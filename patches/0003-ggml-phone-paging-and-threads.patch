@@ -1,0 +1,277 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a645f2b..9308ffd 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -588,6 +588,13 @@ struct ggml_state {
+ 
+ static struct ggml_state g_state = {0};
+ 
++#ifdef LLAMA_AUTO_PAGING
++static int ggml_barrier_spins = 2000;
++#else
++static int ggml_barrier_spins = INT_MAX;
++#endif
++void ggml_barrier_set_spins(int n) { ggml_barrier_spins = n; }
++
+ void ggml_barrier(struct ggml_threadpool * tp) {
+     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+     if (n_threads == 1) {
+@@ -612,8 +619,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     }
+ 
+     // wait for other threads
+-    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+-        ggml_thread_cpu_relax();
++    // A thread that only spins can hold the very core the last thread needs, costing a time slice per barrier. Phones stack
++    // threads like that often, so give the core up after a short spin.
++    for (int spins = 0; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; spins++) {
++        if (spins >= ggml_barrier_spins) { sched_yield(); } else { ggml_thread_cpu_relax(); }
+     }
+ 
+     // exit barrier (full seq-cst fence)
+@@ -3300,6 +3309,51 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++#if defined(__linux__)
++#include <sys/mman.h>
++// For models larger than RAM. Once the experts of a layer are known, ask the kernel to read all their weights
++// (gate, up and down) at once, instead of page-faulting through them. Also covers rows of tables over 1 GiB.
++// Enabled with GGML_EXPERT_PREFETCH=1. Needs weights used directly from the mapped file (no repacking).
++static void ggml_willneed(const char * p, size_t n) {
++    const uintptr_t beg = (uintptr_t) p & ~(uintptr_t) 4095;
++    madvise((void *) beg, (uintptr_t) p + n - beg, MADV_WILLNEED);
++}
++static void ggml_expert_prefetch(const struct ggml_cgraph * cgraph, int node_n, int ith, int nth) {
++    const struct ggml_tensor * node = cgraph->nodes[node_n];
++    int k = 0;
++    if (node->op == GGML_OP_GET_ROWS && ggml_nbytes(node->src[0]) > ((size_t) 1 << 30) && node->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(node->src[1])) {
++        const int32_t * rows = (const int32_t *) node->src[1]->data;
++        for (int64_t i = 0; i < ggml_nelements(node->src[1]); i++) {
++            if (rows[i] >= 0 && rows[i] < node->src[0]->ne[1] && k++ % nth == ith) {
++                ggml_willneed((const char *) node->src[0]->data + rows[i] * node->src[0]->nb[1], node->src[0]->nb[1]);
++            }
++        }
++        return;
++    }
++    if (node->op != GGML_OP_MUL_MAT_ID) { return; }
++    const struct ggml_tensor * ids = node->src[2];
++    for (int j = node_n - 1; j >= 0 && j > node_n - 32; j--) {
++        if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[j]->src[2] == ids) { return; } // already requested
++    }
++    uint64_t used[16] = {0};
++    for (int64_t t = 0; t < ids->ne[1]; t++) {
++        for (int64_t e = 0; e < ids->ne[0]; e++) {
++            const int32_t id = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + e * ids->nb[0]);
++            if (id >= 0 && id < 1024) { used[id / 64] |= 1ull << (id % 64); }
++        }
++    }
++    for (int j = node_n; j < cgraph->n_nodes && j < node_n + 32; j++) {
++        const struct ggml_tensor * n = cgraph->nodes[j];
++        if (n->op != GGML_OP_MUL_MAT_ID || n->src[2] != ids) { continue; }
++        for (int64_t id = 0; id < n->src[0]->ne[2] && id < 1024; id++) {
++            if ((used[id / 64] >> (id % 64) & 1) && k++ % nth == ith) {
++                ggml_willneed((const char *) n->src[0]->data + id * n->src[0]->nb[2], n->src[0]->nb[2]);
++            }
++        }
++    }
++}
++#endif
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3328,6 +3382,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++#if defined(__linux__)
++    #ifdef LLAMA_AUTO_PAGING
++    const bool expert_prefetch = true;
++#else
++    const bool expert_prefetch = getenv("GGML_EXPERT_PREFETCH") != NULL;
++#endif
++#endif
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3340,6 +3402,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++#if defined(__linux__)
++        if (expert_prefetch) { ggml_expert_prefetch(cgraph, node_n, params.ith, params.nth); }
++#endif
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..f3b9ddd 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include <cctype>
+ #include <string>
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <vector>
+ 
+ #ifdef GGML_USE_CPU_HBM
+@@ -99,6 +102,8 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
+ struct ggml_backend_cpu_context {
+     int                 n_threads;
+     ggml_threadpool_t   threadpool;
++    ggml_threadpool_t   own_pool;       // kept between graphs when the caller supplies no threadpool
++    int                 own_pool_threads;
+ 
+     uint8_t *           work_data;
+     size_t              work_size;
+@@ -117,6 +122,7 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
+ 
+ static void ggml_backend_cpu_free(ggml_backend_t backend) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
++    if (cpu_ctx->own_pool) { ggml_threadpool_free(cpu_ctx->own_pool); }
+     delete[] cpu_ctx->work_data;
+     delete cpu_ctx;
+     delete backend;
+@@ -167,10 +173,78 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
+     GGML_UNUSED(backend);
+ }
+ 
++// Apps that never set a threadpool would otherwise start and stop all threads for every graph (every token). On phones, new
++// threads begin on slow cores at low clocks. GGML_THREAD_MODE=kept|disposable overrides the default, for measurements.
++extern "C" void ggml_barrier_set_spins(int n);
++
++#ifdef LLAMA_AUTO_PAGING
++#include <android/log.h>
++#include <cstdio>
++// Cores to compute on: all but the slowest cluster, which is left to the user interface (all cores if fewer than 4 would remain).
++static unsigned long ggml_fast_cores() {
++    static const unsigned long mask = [] {
++        long f[64] = {0}, lo = 0; int n = 0;
++        for (; n < 64; n++) {
++            char path[96]; snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
++            FILE * fp = fopen(path, "r"); if (!fp) { break; }
++            if (fscanf(fp, "%ld", &f[n]) != 1) { f[n] = 0; }
++            fclose(fp);
++            if (n == 0 || f[n] < lo) { lo = f[n]; }
++        }
++        unsigned long m = 0; for (int i = 0; i < n; i++) { if (f[i] > lo) { m |= 1ul << i; } }
++        return __builtin_popcountl(m) >= 4 ? m : 0;
++    }();
++    return mask;
++}
++// Average time per graph (one per generated token), to logcat
++static void ggml_log_speed(int64_t us, int n_threads) {
++    static int64_t sum = 0; static int n = 0;
++    sum += us;
++    if (++n == 16) { __android_log_print(ANDROID_LOG_INFO, "ggml-speed", "%.1f ms per graph, %d threads", sum / 16e3, n_threads); sum = 0; n = 0; }
++}
++#endif
++
++static ggml_threadpool_t ggml_backend_cpu_pool(struct ggml_backend_cpu_context * ctx) {
++    static const char * mode = getenv("GGML_THREAD_MODE");
++#ifdef LLAMA_AUTO_PAGING
++    const bool keep = ctx->threadpool == NULL || (mode && !strcmp(mode, "kept"));
++#else
++    const bool keep = mode && !strcmp(mode, "kept");
++#endif
++    if (mode && !strcmp(mode, "disposable")) { return NULL; }
++    if (!keep || ctx->n_threads < 2) { return ctx->threadpool; }
++    if (ctx->own_pool && ctx->own_pool_threads != ctx->n_threads) {
++        ggml_threadpool_free(ctx->own_pool);
++        ctx->own_pool = NULL;
++    }
++    if (!ctx->own_pool) {
++        struct ggml_threadpool_params p = ggml_threadpool_params_default(ctx->n_threads);
++        if (const char * s = getenv("GGML_BARRIER_SPINS")) { ggml_barrier_set_spins(atoi(s)); }
++        if (const char * m = getenv("GGML_PIN_MASK")) { // hex mask, one core per thread
++            const unsigned long mask = strtoul(m, NULL, 16);
++            for (int i = 0; i < 64; i++) { p.cpumask[i] = (mask >> i) & 1; }
++            p.strict_cpu = true;
++        }
++#ifdef LLAMA_AUTO_PAGING
++        else if (const unsigned long mask = ggml_fast_cores()) {
++            for (int i = 0; i < 64; i++) { p.cpumask[i] = (mask >> i) & 1; }
++            p.strict_cpu = true;
++        }
++#endif
++        ctx->own_pool = ggml_threadpool_new(&p);
++        ctx->own_pool_threads = ctx->n_threads;
++    }
++    return ctx->own_pool ? ctx->own_pool : ctx->threadpool;
++}
++
+ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+ 
+-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
++#ifdef LLAMA_AUTO_PAGING
++    if (const int fast = __builtin_popcountl(ggml_fast_cores())) { cpu_ctx->n_threads = std::min(cpu_ctx->n_threads, fast); }
++    const int64_t t_start = ggml_time_us();
++#endif
++    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, ggml_backend_cpu_pool(cpu_ctx));
+ 
+     if (cpu_ctx->work_size < cplan.work_size) {
+         delete[] cpu_ctx->work_data;
+@@ -187,7 +261,11 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
+     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
+     cplan.use_ref             = cpu_ctx->use_ref;
+ 
+-    return ggml_graph_compute(cgraph, &cplan);
++    const enum ggml_status status = ggml_graph_compute(cgraph, &cplan);
++#ifdef LLAMA_AUTO_PAGING
++    ggml_log_speed(ggml_time_us() - t_start, cplan.n_threads);
++#endif
++    return status;
+ }
+ 
+ static const struct ggml_backend_i ggml_backend_cpu_i = {
+@@ -225,6 +303,8 @@ ggml_backend_t ggml_backend_cpu_init(void) {
+ 
+     ctx->n_threads           = GGML_DEFAULT_N_THREADS;
+     ctx->threadpool          = NULL;
++    ctx->own_pool            = NULL;
++    ctx->own_pool_threads    = 0;
+     ctx->work_data           = NULL;
+     ctx->work_size           = 0;
+     ctx->abort_callback      = NULL;
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..a23c10f 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5208,6 +5208,21 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
+     GGML_UNUSED(buft);
+ }
+ 
++// Model files whose weights are stored already repacked, so they can be used straight from the mapped file.
++// The layout depends on the CPU: the file records it and the loader compares it with ggml_cpu_prepack_layout().
++static bool ggml_cpu_prepacked = false;
++extern "C" GGML_BACKEND_API void ggml_cpu_set_prepacked(bool on) { ggml_cpu_prepacked = on; }
++extern "C" GGML_BACKEND_API const char * ggml_cpu_prepack_layout(void) {
++    return ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8() ? "arm-i8mm-1" : "none";
++}
++// Weights that prepacking covers: layer matrices and the output layer, never the token embeddings.
++extern "C" GGML_BACKEND_API bool ggml_cpu_is_prepacked(const struct ggml_tensor * t) {
++    const size_t n = strlen(t->name);
++    return t->op == GGML_OP_NONE && n > 7 && strcmp(t->name + n - 7, ".weight") == 0 &&
++           (strncmp(t->name, "blk.", 4) == 0 || strcmp(t->name, "output.weight") == 0) &&
++           (ggml_n_dims(t) == 2 || ggml_n_dims(t) == 3) && ggml_repack_get_optimal_repack_type(t) != nullptr;
++}
++
+ namespace ggml::cpu::repack {
+ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
+@@ -5251,6 +5266,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+             }
++            if (ggml_cpu_prepacked && ggml_cpu_is_prepacked(op->src[0])) {
++                return const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(op->src[0]));
++            }
+         }
+         return nullptr;
+     }

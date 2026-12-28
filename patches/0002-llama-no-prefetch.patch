@@ -1,0 +1,52 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..9d5a782 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -712,8 +712,14 @@ struct llama_mmap::impl {
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
++        // for models larger than RAM: loading the whole file up front evicts the experts already cached
++        bool no_prefetch = getenv("LLAMA_NO_PREFETCH") != nullptr;
++#ifdef LLAMA_AUTO_PAGING
++        no_prefetch = no_prefetch || size > (size_t) sysconf(_SC_PHYS_PAGES) * (size_t) sysconf(_SC_PAGESIZE) / 10 * 7;
++#endif
++        if (no_prefetch) { prefetch = 0; }
+ #ifdef __linux__
+-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
++        if (!no_prefetch && posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+                     strerror(errno));
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 1264348..727911e 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,5 +1,8 @@
+ #include "llama-model.h"
+ 
++extern "C" void ggml_cpu_set_prepacked(bool on);
++extern "C" const char * ggml_cpu_prepack_layout(void);
++
+ #include "llama-arch.h"
+ #include "llama-ext.h"
+ #include "llama-hparams.h"
+@@ -1924,7 +1927,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         __func__, load_mode_name);
+ 
+     // build a list of buffer types for the CPU and GPU devices
+-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
++    // weights stored already repacked for one CPU family (tools/prepack.cpp)
++    bool prepacked = false;
++    if (const int64_t kid = gguf_find_key(ml.metadata, "general.prepacked"); kid >= 0) {
++        const char * layout = gguf_get_val_str(ml.metadata, kid);
++        if (strcmp(layout, ggml_cpu_prepack_layout()) != 0) {
++            throw std::runtime_error(format("weights are prepacked for '%s', this CPU uses '%s'", layout, ggml_cpu_prepack_layout()));
++        }
++        prepacked = true;
++    }
++    ggml_cpu_set_prepacked(prepacked);
++    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && !prepacked, params.no_host);
+     for (const auto & dev : devices) {
+         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+         // add CPU buffer types as a fallback
