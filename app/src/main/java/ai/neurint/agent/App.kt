@@ -22,8 +22,9 @@ class App : Application() {
     lateinit var session: Session
     val settings = SettingsStore(getSharedPreferences("settings", Context.MODE_PRIVATE))
     val tools = Toolbox(this, files, { settings.current.value }) { session.onScreen }
+    val models = Models(this, scope)
     session = Session(
-      scope, settings, Models(this, scope), files,
+      scope, settings, models, files,
       toolbox = tools::of, stateDir = File(noBackupFilesDir, "instructions"),
       cannotRun = { if (ThisPhone.read(this).runsEngine) null else ThisPhone.TOO_OLD },
       onReply = { if (it) ReplyService.start(this) else ReplyService.stop() },

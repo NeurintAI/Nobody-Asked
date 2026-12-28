@@ -3,6 +3,9 @@ project("smollm")
 
 # llama.cpp, fetched and patched by scripts/llama.sh
 add_subdirectory(../../../../llama.cpp llama.cpp)
+# Reads images. Without video, which would need ffmpeg.
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
+add_subdirectory(../../../../llama.cpp/tools/mtmd mtmd)
 set(LLAMA_DIR_RELATIVE "../../../../llama.cpp")
 get_filename_component(LLAMA_DIR ${LLAMA_DIR_RELATIVE} ABSOLUTE)
 
@@ -56,7 +59,7 @@ function(build_library target_name)
     )
     target_link_libraries(
             ${target_name}
-            android log llama
+            android log llama mtmd
     )
     target_link_options(
             ${target_name}

@@ -12,11 +12,14 @@ import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 
 /** A file the user is adding to a message. */
-data class Attachment(val name: String, val text: String? = null, val problem: String? = null, val id: String = newId()) {
+data class Attachment(val name: String, val text: String? = null, /** Instead of the text. */ val shots: List<Shot> = emptyList(), val problem: String? = null, val id: String = newId()) {
   val loading get() = text == null && problem == null
 }
 
-/** Gets the text out of a file. Errors are for the user. */
+/** What is in a file: its text, or images. */
+class Content(val text: String, val shots: List<Shot> = emptyList())
+
+/** Gets the text or the images out of a file. Errors are for the user. */
 object Reader {
   private const val MAX_BYTES = 30_000_000
   private const val MAX_TEXT = 4_000_000
@@ -24,18 +27,20 @@ object Reader {
   fun name(context: Context, uri: Uri): String =
     runCatching { context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } }.getOrNull()?.ifBlank { null } ?: "File"
 
-  fun read(context: Context, uri: Uri, name: String): String {
+  fun read(context: Context, uri: Uri, name: String): Content {
     require(uri.scheme == "content") { "This file cannot be opened" } // never a path into this app's own storage
     val bytes = (context.contentResolver.openInputStream(uri) ?: error("This file cannot be opened")).use { it.readNBytes(MAX_BYTES + 1) }
     check(bytes.size <= MAX_BYTES) { "Larger than 30 MB" }
-    if (bytes.startsWith("%PDF")) return checked((context.contentResolver.openFileDescriptor(uri, "r") ?: error("This file cannot be opened")).use { fd ->
+    if (bytes.startsWith("%PDF")) return (context.contentResolver.openFileDescriptor(uri, "r") ?: error("This file cannot be opened")).use { fd ->
       val pdf = try { PdfRenderer(fd) } catch (e: SecurityException) { error("This PDF has a password") }
-      pdf.use { p -> buildString { for (i in 0 until p.pageCount) { if (length > MAX_TEXT) break; p.openPage(i).use { page -> page.textContents.forEach { append(it.text).append('\n') } }; append('\n') } } }
-    }, "This PDF has no text in it, only pictures")
-    return text(name, bytes)
+      pdf.use { p -> val text = buildString { for (i in 0 until p.pageCount) { if (length > MAX_TEXT) break; p.openPage(i).use { page -> page.textContents.forEach { append(it.text).append('\n') } }; append('\n') } }
+        if (text.isBlank()) Content("", Pictures.pages(name, p)) else Content(checked(text, "")) }
+    }
+    if (Pictures.isPicture(bytes)) return Content("", listOf(Pictures.read(name, bytes)))
+    return Content(text(name, bytes))
   }
 
-  /** Everything except PDF. */
+  /** Everything except PDF and images. */
   fun text(name: String, bytes: ByteArray): String {
     if (bytes.startsWith("PK")) return checked(office(bytes) ?: error("This kind of file cannot be read"), "There is no text in this file")
     val text = when {

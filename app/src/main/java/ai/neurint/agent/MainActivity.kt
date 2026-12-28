@@ -10,10 +10,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import ai.neurint.agent.data.Content
+import ai.neurint.agent.data.Pictures
 import ai.neurint.agent.data.Reader
+import java.io.File
 import ai.neurint.agent.ui.Main
 
 fun add(session: Session, context: Context, uri: Uri) { val name = Reader.name(context, uri); session.attach(name) { Reader.read(context, uri, name) } }
+
+/** The camera app puts its photo into a file that is deleted as soon as it has been read. */
+object Camera {
+  private fun file(context: Context) = File(context.cacheDir, "camera/photo.jpg")
+  fun target(context: Context): Uri = FileProvider.getUriForFile(context, context.packageName + ".camera", file(context).also { it.parentFile!!.mkdirs(); it.delete() })
+  fun add(session: Session, context: Context) = session.attach("Photo") { try { Content("", listOf(Pictures.read("Photo", file(context).readBytes()))) } finally { clear(context) } }
+  fun clear(context: Context) { file(context).delete() }
+}
 
 class MainActivity : ComponentActivity() {
   private val session get() = (application as App).session

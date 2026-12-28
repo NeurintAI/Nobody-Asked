@@ -4,9 +4,14 @@
 #include "llama.h"
 #include <stdexcept>
 #include "ggml.h"
+#include <cstdint>
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
+
+struct mtmd_context;
+struct mtmd_input_chunks;
 
 class LLMInference {
 public:
@@ -28,6 +33,9 @@ public:
     void startOver();    // a new chat with the same model; the last one is kept for resumeChat()
     bool resumeChat();   // back to the last chat; call after adding the same system message
     int countTokens(const char *text) const;
+    // Pictures: a message names one as \x1A, eight hex digits, \x1A. It must be added before it is read.
+    bool setVision(const char *path, int maxTokens); // the model's vision file, loaded with the first picture; false if this model cannot use one
+    void addPicture(int id, std::vector<uint8_t> file, int tokens); // a JPEG or PNG; tokens: about how many it takes
     // A chat for later: its messages exactly as the model saw them, and what it remembers of them (without any text).
     std::string exportMessages();
     bool importMessages(const std::string &data); // replaces the messages, also the instructions
@@ -78,6 +86,24 @@ private:
     llama_token _forbidden = LLAMA_TOKEN_NULL;
     void _evaluated(const llama_token *tokens, int n);
     void _setPrompt(const std::string &prompt);
+
+    // In the token lists a picture is -(2 + its number), followed by INSIDE for each further place it takes.
+    static constexpr llama_token INSIDE = -1;
+    struct Picture {
+        int about = 0, places = 0; // tokens: expected, and exactly once it is prepared
+        std::vector<uint8_t> file;
+        mtmd_input_chunks *chunks = nullptr;
+        std::vector<llama_token> instead; // if it is gone
+    };
+    std::map<int, Picture> _pictures;
+    std::string _visionPath;
+    int _pictureMax = 0;
+    mtmd_context *_vision = nullptr;
+    void _forgetPictures();
+    Picture &_prepared(int id);
+    std::string _piece(llama_token token) const;
+    std::vector<llama_token> _tokens(const std::string &text, bool start); // of text with pictures
+    int _readPart(const llama_token *tokens, int n, int max); // evaluates up to max tokens or one picture; returns how many
 
     void _forgetAll();
     static void _freeMessages(std::vector<llama_chat_message> &messages);

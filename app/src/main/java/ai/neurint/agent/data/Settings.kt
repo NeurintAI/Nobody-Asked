@@ -25,6 +25,8 @@ data class Settings(
   val instructions: String = "",
   val temperature: Float = 0.7f,
   val context: Int = 16384,
+  /** Tokens for each image: more detail takes longer to read. */
+  val detail: Int = 280,
   val keepModel: Boolean = true,
   val look: Look = Look.SYSTEM,
 )

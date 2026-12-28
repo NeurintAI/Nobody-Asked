@@ -3,9 +3,15 @@ package ai.neurint.agent.ui
 import android.content.ClipData
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import android.graphics.BitmapFactory
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -35,6 +41,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -52,6 +60,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,7 +75,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -77,11 +93,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.neurint.agent.Session
 import ai.neurint.agent.add
+import ai.neurint.agent.Camera
+import ai.neurint.agent.data.Arriving
 import ai.neurint.agent.data.Attachment
 import ai.neurint.agent.data.Message
 import ai.neurint.agent.data.ModelFile
 import ai.neurint.agent.data.Part
 import ai.neurint.agent.data.duration
+import ai.neurint.agent.data.size as inBytes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import ai.neurint.agent.engine.LiveReply
 import ai.neurint.agent.engine.ModelState
 import kotlinx.coroutines.delay
@@ -90,6 +111,25 @@ import kotlinx.coroutines.launch
 
 /** At most about 15 new versions a second: faster than one can read, and it leaves the processor to the model. The last one always arrives. */
 fun LiveReply.forScreen() = flow { message.collect { emit(it); delay(66) } }
+
+/** Where to get the images of the chat on the screen. */
+val LocalPictures = staticCompositionLocalOf<suspend (String) -> ByteArray?> { { null } }
+
+enum class From { PHOTOS, CAMERA, FILES }
+
+/** The chosen model cannot see the added images. [action] helps, if there is a way. */
+class Blind(val text: String, val action: String? = null, val onAction: () -> Unit = {})
+
+private fun blind(session: Session, model: ModelFile, installed: List<ModelFile>, arriving: Map<String, Arriving>, onModels: () -> Unit): Blind {
+  val coming = model.eyes?.let { arriving[it.file] }
+  val other = installed.firstOrNull { it.seesImages }
+  return when {
+    coming != null && coming.problem == null -> Blind("Image recognition is downloading" + if (coming.total > 0) ": ${coming.done * 100 / coming.total}%" else "…")
+    model.eyes != null -> Blind("${model.name} needs one more file to see images.", "Download ${inBytes(model.eyes.bytes)}") { session.models.download(model.eyes.url, model.eyes.bytes) }
+    other != null -> Blind("${model.name} cannot see images.", "Use ${other.name}") { session.useModel(other.file) }
+    else -> Blind("${model.name} cannot see images.", "Get one that can", onModels)
+  }
+}
 
 @Composable
 fun ChatPage(session: Session, onMenu: () -> Unit, onModels: () -> Unit, onFirstSend: () -> Unit) {
@@ -104,7 +144,7 @@ fun ChatPage(session: Session, onMenu: () -> Unit, onModels: () -> Unit, onFirst
         shown.loading -> Spinner(24.dp)
         installed?.isEmpty() == true && shown.chat.messages.isEmpty() -> NoModel(onModels)
         shown.chat.messages.isEmpty() -> Text("What can I do for you?", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        else -> key(shown.chat.id) { Messages(shown.chat.messages, shown.live) }
+        else -> key(shown.chat.id) { CompositionLocalProvider(LocalPictures provides { session.picture(shown.chat.id, it) }) { Messages(shown.chat.messages, shown.live) } }
       }
     }
     ongoing?.let { o -> if (o.chat.id != shown.chat.id) Elsewhere(o.live, o.chat.title) { session.open(o.chat.id) } }
@@ -113,7 +153,22 @@ fun ChatPage(session: Session, onMenu: () -> Unit, onModels: () -> Unit, onFirst
     val draft by session.draft.collectAsState()
     val context = LocalContext.current.applicationContext
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { all -> all.take(20).forEach { add(session, context, it) } }
-    Input(attachments, session::detach, { pick.launch(arrayOf("*/*")) }, draft, session::draftTaken, writing = ongoing != null, here = shown.live != null, ready = installed?.isNotEmpty() == true, onSend = { text -> session.send(text).also { if (it) onFirstSend() } }, onStop = session::stop)
+    val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { all -> all.forEach { add(session, context, it) } }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { if (it) Camera.add(session, context) else Camera.clear(context) }
+    val arriving by session.models.arriving.collectAsState()
+    val settings by session.settings.current.collectAsState()
+    val model = installed?.firstOrNull { it.file == settings.model }
+    val blind = if (attachments.any { it.shots.isNotEmpty() } && model != null && !model.seesImages) blind(session, model, installed.orEmpty(), arriving, onModels) else null
+    val attach = { from: From ->
+      try {
+        when (from) {
+          From.PHOTOS -> photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+          From.CAMERA -> camera.launch(Camera.target(context))
+          From.FILES -> pick.launch(arrayOf("*/*"))
+        }
+      } catch (e: android.content.ActivityNotFoundException) { android.widget.Toast.makeText(context, "There is no app for this", android.widget.Toast.LENGTH_LONG).show() }
+    }
+    Input(attachments, session::detach, attach, blind, draft, session::draftTaken, writing = ongoing != null, here = shown.live != null, ready = installed?.isNotEmpty() == true, onSend = { text -> session.send(text).also { if (it) onFirstSend() } }, onStop = session::stop)
   }
 }
 
@@ -163,7 +218,7 @@ fun ModelButton(state: ModelState, reading: Float?, chosen: String?, installed: 
       }
     }
     DropdownMenu(open, { open = false }) {
-      for (m in installed) DropdownMenuItem({ Text(m.name) }, { open = false; onPick(m.file) }, trailingIcon = { if (m.file == chosen) Icon(Icons.Rounded.Check, "In use", tint = Done) })
+      for (m in installed) DropdownMenuItem({ Column { Text(m.name); if (m.seesImages) Quiet("Sees images") } }, { open = false; onPick(m.file) }, trailingIcon = { if (m.file == chosen) Icon(Icons.Rounded.Check, "In use", tint = Done) })
       if (installed.isNotEmpty()) HorizontalDivider()
       DropdownMenuItem({ Text("Add or remove models") }, { open = false; onModels() })
     }
@@ -186,6 +241,7 @@ fun Messages(messages: List<Message>, live: LiveReply?) {
 /** Each paragraph group and card is an item of its own: while text comes in, only the last one changes. */
 private fun LazyListScope.message(m: Message, seenLive: Boolean) {
   if (m.fromUser) {
+    if (m.pictures.isNotEmpty()) item("${m.id}/pictures", "pictures") { PicturesOf(m.pictures) }
     if (m.files.isNotEmpty()) item("${m.id}/files", "files") { Files(m.files) }
     if (m.text.isNotBlank()) item(m.id, "question") { Bubble(m.text) }
     return
@@ -193,7 +249,7 @@ private fun LazyListScope.message(m: Message, seenLive: Boolean) {
   m.parts.forEachIndexed { i, part ->
     val last = m.writing && i == m.parts.lastIndex
     when (part) {
-      is Part.File -> {} // only in questions
+      is Part.File, is Part.Picture -> {} // only in questions
       is Part.Text -> if (part.text.isNotBlank()) item("${m.id}/$i/t", "text") { ReplyText(part.text, last, seenLive, Modifier.fillMaxWidth().padding(vertical = 6.dp)) }
       is Part.Work -> item("${m.id}/$i/w", "work") { WorkCard(part, m.writing && m.parts.drop(i + 1).all { it is Part.Text && it.text.isBlank() }, Modifier.padding(vertical = 6.dp)) }
     }
@@ -210,15 +266,48 @@ private fun Files(files: List<Part.File>) = Column(Modifier.fillMaxWidth().paddi
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PicturesOf(pictures: List<Part.Picture>) = FlowRow(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp), Arrangement.spacedBy(6.dp, Alignment.End), Arrangement.spacedBy(6.dp)) {
+  val load = LocalPictures.current
+  for (p in pictures) {
+    val image by produceState<ImageBitmap?>(null, p) { value = if (p.width == 0) null else load(p.id)?.let { decode(it) } }
+    var show by remember { mutableStateOf(false) }
+    val shape = if (p.width > 0) (p.width.toFloat() / p.height).coerceIn(0.5f, 2f) else 1f
+    val high = if (pictures.size == 1) 200.dp else 110.dp
+    // The space is there before the image is, so that the chat does not jump.
+    Box(Modifier.height(if (shape > 1.3f) high / 1.3f else high).aspectRatio(shape, matchHeightConstraintsFirst = true).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest).clickable(enabled = image != null, onClickLabel = "Show the image") { show = true }) {
+      image?.let { Image(it, p.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+    }
+    if (show) image?.let { i ->
+      Dialog({ show = false }, DialogProperties(usePlatformDefaultWidth = false)) { Box(Modifier.fillMaxSize().clickable(onClickLabel = "Close") { show = false }.padding(16.dp), Alignment.Center) { Image(i, p.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) } }
+    }
+  }
+}
+
+private suspend fun decode(jpeg: ByteArray, atMost: Int = Int.MAX_VALUE): ImageBitmap? = withContext(Dispatchers.Default) {
+  val options = BitmapFactory.Options()
+  if (atMost != Int.MAX_VALUE) {
+    options.inJustDecodeBounds = true
+    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = maxOf(1, minOf(options.outWidth, options.outHeight) / atMost)
+  }
+  BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options)?.asImageBitmap()
+}
+
 private fun length(chars: Int) = if (chars < 1000) "$chars characters" else "${chars / 1000}k characters"
 
 /** A file, before or after it is sent. */
 @Composable
-private fun Chip(name: String, about: String, bad: Boolean = false, loading: Boolean = false, onClick: (() -> Unit)? = null, onRemove: (() -> Unit)? = null) = Row(
+private fun Chip(name: String, about: String, bad: Boolean = false, loading: Boolean = false, onClick: (() -> Unit)? = null, onRemove: (() -> Unit)? = null, image: ByteArray? = null) = Row(
   Modifier.widthIn(max = 260.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest).clickable(enabled = onClick != null, onClickLabel = "Show the text") { onClick?.invoke() }.padding(start = 10.dp, end = if (onRemove == null) 12.dp else 0.dp),
   Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
 ) {
-  if (loading) Spinner() else Icon(Icons.Rounded.Description, null, Modifier.size(18.dp), tint = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+  val small by produceState<ImageBitmap?>(null, image) { value = image?.let { decode(it, 100) } }
+  if (loading) Spinner()
+  else if (image != null) Box(Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainer)) { small?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } }
+  else Icon(Icons.Rounded.Description, null, Modifier.size(18.dp), tint = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
   Column(Modifier.weight(1f, fill = false).padding(vertical = 7.dp)) {
     Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
     Text(about, style = MaterialTheme.typography.bodySmall, color = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
@@ -276,16 +365,27 @@ fun Elsewhere(live: LiveReply, title: String, onOpen: () -> Unit) {
 
 @Composable
 fun Input(
-  attachments: List<Attachment>, onRemove: (String) -> Unit, onAttach: () -> Unit, draft: String, onDraftTaken: () -> Unit, writing: Boolean, here: Boolean, ready: Boolean, onSend: (String) -> Boolean, onStop: () -> Unit,
+  attachments: List<Attachment>, onRemove: (String) -> Unit, onAttach: (From) -> Unit, blind: Blind?, draft: String, onDraftTaken: () -> Unit, writing: Boolean, here: Boolean, ready: Boolean, onSend: (String) -> Boolean, onStop: () -> Unit,
 ) {
   var text by rememberSaveable { mutableStateOf("") }
   LaunchedEffect(draft) { if (draft.isNotEmpty()) { text = draft; onDraftTaken() } }
   val focus = LocalFocusManager.current
   if (attachments.isNotEmpty()) LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    items(attachments, { it.id }) { a -> Chip(a.name, a.problem ?: a.text?.let { length(it.length) } ?: "Reading…", a.problem != null, a.loading, onRemove = { onRemove(a.id) }) }
+    items(attachments, { it.id }) { a -> Chip(a.name, a.problem ?: when (a.shots.size) { 0 -> a.text?.let { length(it.length) } ?: "Reading…"; 1 -> if (a.shots[0].page) "1 page, as an image" else "Image"; else -> "${a.shots.size} pages, as images" }, a.problem != null, a.loading, onRemove = { onRemove(a.id) }, image = a.shots.firstOrNull()?.jpeg) }
+  }
+  if (blind != null) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+    Text(blind.text, Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    blind.action?.let { TextButton(blind.onAction) { Text(it) } }
   }
   Row(Modifier.fillMaxWidth().padding(12.dp, 6.dp, 12.dp, 10.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(26.dp)).padding(start = 4.dp, end = 6.dp), verticalAlignment = Alignment.Bottom) {
-    IconButton(onAttach, Modifier.padding(vertical = 3.dp)) { Icon(Icons.Rounded.AttachFile, "Add files", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+    var menu by remember { mutableStateOf(false) }
+    Box {
+      IconButton({ menu = true }, Modifier.padding(vertical = 3.dp)) { Icon(Icons.Rounded.AttachFile, "Add images or files", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+      DropdownMenu(menu, { menu = false }) {
+        for ((from, label, icon) in listOf(Triple(From.PHOTOS, "Photos", Icons.Rounded.Image), Triple(From.CAMERA, "Camera", Icons.Rounded.PhotoCamera), Triple(From.FILES, "Files", Icons.Rounded.Description)))
+          DropdownMenuItem({ Text(label) }, { menu = false; onAttach(from) }, leadingIcon = { Icon(icon, null) })
+      }
+    }
     Box(Modifier.weight(1f).padding(vertical = 15.dp)) {
       if (text.isEmpty()) Text(if (writing && !here) "Another chat is still working" else "Message", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
       BasicTextField(
@@ -293,7 +393,7 @@ fun Input(
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface), cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
     }
-    val canSend = ready && !writing && attachments.none { it.loading } && (text.isNotBlank() || attachments.any { it.text != null })
+    val canSend = ready && !writing && blind == null && attachments.none { it.loading } && (text.isNotBlank() || attachments.any { it.text != null })
     Box(
       Modifier.padding(vertical = 6.dp).size(42.dp).clip(CircleShape).background(if (canSend || here) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
         .clickable(enabled = canSend || here) { if (here) onStop() else if (onSend(text)) { text = ""; focus.clearFocus() } },

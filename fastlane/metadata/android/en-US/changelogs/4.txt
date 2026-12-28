@@ -1,0 +1,4 @@
+- Image recognition with Gemma 4 E4B and E2B: add photos, use the camera, or share images to the app
+- Scanned PDFs are read as images
+- The app finds out from the model file whether a model sees images, and says so
+- Already have Gemma 4? Tap "Add image recognition" on the Models page

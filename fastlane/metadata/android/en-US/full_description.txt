@@ -1,6 +1,6 @@
 Nobody Asked is a local agent chat: a chat with an AI agent that runs on your phone. The model works on the device itself, without an account and without sending your chats to a server.
 
-It can search the web, open pages, read and write files in folders you choose, set timers and alarms, prepare messages and calendar events, and start helpers that work on parts of a task.
+It can search the web, open pages, read and write files in folders you choose, set timers and alarms, prepare messages and calendar events, and start helpers that work on parts of a task. With a model that can see, it also answers questions about photos, screenshots and scanned pages.
 
 <b>You decide what it may do</b>
 • Everything asks first. Allow it once, or make a rule for a site, folder, file, app or chat.

@@ -17,7 +17,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-@Immutable data class ModelFile(val file: String, val bytes: Long) { val name get() = file.removeSuffix(".gguf") }
+/** A model on this phone. [vision] is the file with which it sees images; [eyes] can be downloaded for it if that is missing. */
+@Immutable data class ModelFile(val file: String, val bytes: Long, val vision: String? = null, val visionBytes: Long = 0, val eyes: Eyes? = null) {
+  val name get() = file.removeSuffix(".gguf")
+  val seesImages get() = vision != null
+}
+
+/** A file that cannot be chatted with, and why. */
+@Immutable data class OtherFile(val file: String, val bytes: Long, val about: String)
+
+/** What a kind of model needs to see images: found by what the model file says about itself. */
+@Immutable data class Eyes(val family: String, val width: Long, val url: String, val bytes: Long) { val file get() = url.substringAfterLast('/') }
 
 /** A model on its way: a download or a copy. */
 @Immutable data class Arriving(val file: String, val done: Long, val total: Long, val problem: String? = null, val note: String = "", /** Bytes per second; 0 if not known yet. */ val speed: Long = 0) {
@@ -36,7 +46,10 @@ class Pace {
   }
 }
 
-@Immutable data class Offer(val name: String, val about: String, val url: String, val bytes: Long, /** Of the phone, as sold. */ val memory: Long, /** The chip it was made for, if any. */ val chip: String? = null) { val file get() = url.substringAfterLast('/') }
+@Immutable data class Offer(val name: String, val about: String, val url: String, val bytes: Long, /** Of the phone, as sold. */ val memory: Long, /** The chip it was made for, if any. */ val chip: String? = null, /** To see images. */ val eyes: Eyes? = null) {
+  val file get() = url.substringAfterLast('/')
+  val whole get() = bytes + (eyes?.bytes ?: 0)
+}
 
 /** The model files on this phone. */
 class Models(context: Context, private val scope: CoroutineScope) {
@@ -48,6 +61,11 @@ class Models(context: Context, private val scope: CoroutineScope) {
   private val files = MutableStateFlow<List<ModelFile>?>(null)
   /** Null until they have been looked up. */
   val installed: StateFlow<List<ModelFile>?> = files
+  private val rest = MutableStateFlow<List<OtherFile>>(emptyList())
+  /** Files that belong to no model here, or that this app cannot use. */
+  val others: StateFlow<List<OtherFile>> = rest
+  private val heads = java.util.concurrent.ConcurrentHashMap<Triple<String, Long, Long>, java.util.Optional<Gguf>>()
+  private fun head(f: File) = heads.getOrPut(Triple(f.name, f.length(), f.lastModified())) { java.util.Optional.ofNullable(Gguf.read(f)) }.orElse(null)
   private val coming = MutableStateFlow<Map<String, Arriving>>(emptyMap())
   val arriving: StateFlow<Map<String, Arriving>> = coming
   private val paces = java.util.concurrent.ConcurrentHashMap<String, Pace>()
@@ -59,8 +77,15 @@ class Models(context: Context, private val scope: CoroutineScope) {
   fun free(): Long = dir?.usableSpace ?: 0
 
   fun refresh() {
-    files.value = dir?.listFiles { f -> f.name.endsWith(".gguf") }.orEmpty().sortedByDescending { it.lastModified() }.map { ModelFile(it.name, it.length()) }
+    val (models, more) = sort(dir?.listFiles { f -> f.name.endsWith(".gguf") }.orEmpty().sortedByDescending { it.lastModified() }.map { it to head(it) })
+    rest.value = more
+    files.value = models
   }
+
+  /** The file with which this model sees images. */
+  fun vision(model: File): File? = files.value?.firstOrNull { it.file == model.name }?.vision?.let(::path)
+
+  fun download(offer: Offer) { download(offer.url, offer.whole); offer.eyes?.let { download(it.url, it.bytes) } }
 
   fun start() { scope.launch(Dispatchers.IO) { refresh(); follow() } }
 
@@ -170,9 +195,30 @@ class Models(context: Context, private val scope: CoroutineScope) {
     }
   }
 
-  fun delete(name: String) { scope.launch(Dispatchers.IO) { path(name).delete(); refresh() } }
+  /** Also what only this model needed to see images. */
+  fun delete(name: String) {
+    scope.launch(Dispatchers.IO) {
+      val all = files.value.orEmpty()
+      all.firstOrNull { it.file == name }?.vision?.takeIf { v -> all.none { it.file != name && it.vision == v } }?.let { path(it).delete() }
+      path(name).delete()
+      refresh()
+    }
+  }
 
   companion object {
+    /** Which files are models, and which of the rest belongs to which. */
+    fun sort(files: List<Pair<File, Gguf?>>): Pair<List<ModelFile>, List<OtherFile>> {
+      val visions = files.filter { it.second?.isVision == true }
+      val models = files.filter { (_, h) -> h == null || !h.isVision && !h.isOtherPart && !h.drawsOnly }.map { (f, h) ->
+        val v = visions.firstOrNull { h?.sees(it.second!!) == true }?.first
+        ModelFile(f.name, f.length(), v?.name, v?.length() ?: 0, if (v == null) eyes.firstOrNull { h?.isOf(it.family, it.width) == true } else null)
+      }
+      val used = models.map { it.vision }.toSet()
+      return models to files.filter { (f, _) -> f.name !in used && models.none { it.file == f.name } }.map { (f, h) ->
+        OtherFile(f.name, f.length(), when { h!!.drawsOnly -> "Makes images. This app cannot run such models yet."; h.isVision -> "For seeing images. Its model is not here."; else -> "Only a part of a model." })
+      }
+    }
+
     private const val FOLDER = "models"
     /** Models this small use tools at random, so they get none (see ActionsBenchmark). */
     fun chatOnly(bytes: Long) = bytes in 1 until 1_000_000_000L
@@ -187,11 +233,14 @@ class Models(context: Context, private val scope: CoroutineScope) {
       .takeIf { it.startsWith("https://") && it.endsWith(".gguf", ignoreCase = true) && it.count { c -> c == '/' } > 2 }
 
     private const val GB = 1_073_741_824L
+    private val eyesE4B = Eyes("gemma4", 2560, "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/mmproj-gemma-4-E4B-it-Q8_0.gguf", 559_874_848)
+    private val eyesE2B = Eyes("gemma4", 1536, "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf", 557_368_096)
+    private val eyes = listOf(eyesE4B, eyesE2B)
     val offers = listOf(
       Offer("MiniCPM5 15B, optimized", "Highest quality. Optimized by Neurint for the Tensor G6.", "https://huggingface.co/Neurint/MiniCPM5-15B-A2.5B-Tensor-G6-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Tensor-G6-Q4_K_M.gguf", 8_553_591_808, 16 * GB, "Tensor G6"),
       Offer("MiniCPM5 15B", "Highest quality. The original version by OpenBMB.", "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", 9_115_883_936, 16 * GB),
-      Offer("Gemma 4 E4B", "Good quality at a medium size. By Google.", "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf", 4_590_807_392, 12 * GB),
-      Offer("Gemma 4 E2B", "Fast, with solid quality. By Google.", "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf", 2_841_481_184, 8 * GB),
+      Offer("Gemma 4 E4B", "Good quality at a medium size. Sees images. By Google.", "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf", 4_590_807_392, 12 * GB, eyes = eyesE4B),
+      Offer("Gemma 4 E2B", "Fast, with solid quality. Sees images. By Google.", "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf", 2_841_481_184, 8 * GB, eyes = eyesE2B),
       Offer("MiniCPM5 2B", "Small and fast, for simple tasks. Tuned by Neurint.", "https://huggingface.co/Neurint/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-imatrix-Q4_K_M.gguf", 1_561_325_344, 6 * GB),
       Offer("MiniCPM5 1B", "The smallest, for older phones. Chat only: no searches or actions. Tuned by Neurint.", "https://huggingface.co/Neurint/MiniCPM5-1B-GGUF/resolve/main/MiniCPM5-1B-imatrix-Q4_K_M.gguf", 688_070_016, 4 * GB),
     )

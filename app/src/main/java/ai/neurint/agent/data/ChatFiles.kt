@@ -30,6 +30,7 @@ data class Seen(val model: String, val system: String, val messageIds: List<Stri
 
 /**
  * All chats, encrypted. For each one
+ * - NAME.pic-ID: an image in it;
  * - NAME.chat: what the screen shows;
  * - NAME.seen: what the model saw, including search results;
  * - NAME.kv: the model's memory, so that nothing has to be read again. Numbers only; the text they belong to is in
@@ -115,6 +116,12 @@ class ChatFiles(private val dir: File, private val key: () -> SecretKey) {
   @Synchronized fun putTokens(id: String, tokens: ByteArray) = write(file(id, "tok"), tokens)
   @Synchronized fun putMemory(id: String, from: java.io.InputStream) { file(id, "kv").outputStream().use { from.copyTo(it) } }
 
+  // The number comes from saved chats, which may be from anywhere.
+  private fun pictureFile(chat: String, id: String) = file(chat, "pic-" + id.replace(Regex("[^A-Za-z0-9-]"), "_"))
+  private fun pictureFiles(chat: String) = file(chat, "pic-").name.let { start -> dir.listFiles { f -> f.name.startsWith(start) && !f.name.endsWith(".part") }.orEmpty() }
+  fun savePicture(chat: String, id: String, jpeg: ByteArray) = write(pictureFile(chat, id), jpeg)
+  fun picture(chat: String, id: String): ByteArray? = orNull("picture") { read(pictureFile(chat, id)) }
+
   private fun dropMemory(name: String) { File(dir, "$name.kv").delete(); File(dir, "$name.tok").delete() }
 
   /** A second, separate chat that goes on from the same point. */
@@ -127,6 +134,7 @@ class ChatFiles(private val dir: File, private val key: () -> SecretKey) {
       val types = if (memory.exists() && dir.usableSpace - memory.length() > MIN_FREE) listOf("seen", "kv", "tok") else listOf("seen")
       for (type in types) if (file(id, type).exists()) file(id, type).copyTo(file(copy.id, type), overwrite = true)
     }
+    orNull("copy pictures") { for (f in pictureFiles(id)) f.copyTo(File(dir, file(copy.id, f.extension).name), overwrite = true) }
     if (workspace(id).exists()) orNull("copy workspace") { workspace(id).copyRecursively(workspace(copy.id), overwrite = true) }
     return copy
   }
@@ -151,6 +159,7 @@ class ChatFiles(private val dir: File, private val key: () -> SecretKey) {
 
   @Synchronized fun delete(id: String) {
     for (type in listOf("chat", "seen", "tok", "kv")) file(id, type).delete()
+    pictureFiles(id).forEach { it.delete() }
     workspace(id).deleteRecursively()
     keep(list().filter { it.id != id })
   }

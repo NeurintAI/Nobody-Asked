@@ -189,6 +189,7 @@ fun SettingsPage(s: Settings, change: ((Settings) -> Settings) -> Unit, onBack: 
     OutlinedTextField(text, { t -> text = t; change { it.copy(instructions = t) } }, Modifier.fillMaxWidth(), placeholder = { Text("For example: answer briefly, use metric units") }, minLines = 2, maxLines = 6)
   }
   Choice("Style", null, listOf(0.3f to "Precise", 0.7f to "Balanced", 1f to "Creative"), s.temperature) { v -> change { it.copy(temperature = v) } }
+  Choice("Detail of images", "For models that see images. More detail helps with small print and takes longer.", listOf(280 to "Normal", 560 to "High", 1120 to "Highest"), s.detail) { v -> change { it.copy(detail = v) } }
   Choice("Chat memory", "How much of a chat the model can keep in mind, in tokens. More uses more of the phone's memory.", listOf(8192 to "8K", 16384 to "16K", 32768 to "32K"), s.context) { v -> change { it.copy(context = v) } }
   Row(Modifier.fillMaxWidth().clickable { change { it.copy(keepModel = !it.keepModel) } }, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
     Column(Modifier.weight(1f)) { Text("Keep the model loaded", style = MaterialTheme.typography.bodyLarge); Quiet("The app is ready at once when you come back, but uses memory meanwhile.", lines = 3) }
@@ -203,25 +204,32 @@ private fun ModelsPage(session: Session, chosen: String?, onBack: () -> Unit) {
   val installed by session.models.installed.collectAsState()
   val arriving by session.models.arriving.collectAsState()
   val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(session.models::import) }
-  ModelsList(installed.orEmpty(), arriving.values.toList(), chosen, remember(installed) { session.models.free() }, LocalContext.current.let { c -> remember { ThisPhone.read(c) } }, { session.useModel(it) }, session.models::delete, { session.models.download(it.url, it.bytes) },
+  val others by session.models.others.collectAsState()
+  ModelsList(installed.orEmpty(), others, arriving.values.toList(), chosen, remember(installed) { session.models.free() }, LocalContext.current.let { c -> remember { ThisPhone.read(c) } }, { session.useModel(it) }, session.models::delete, { session.models.download(it) }, { session.models.download(it.url, it.bytes) },
     { link -> Models.address(link)?.let { session.models.download(it); true } ?: false }, { pick.launch(arrayOf("*/*")) }, session.models::cancel, onBack)
 }
 
 @Composable
 fun ModelsList(
-  installed: List<ModelFile>, arriving: List<Arriving>, chosen: String?, free: Long, phone: ThisPhone, onUse: (String) -> Unit, onDelete: (String) -> Unit, onDownload: (Offer) -> Unit,
+  installed: List<ModelFile>, others: List<OtherFile>, arriving: List<Arriving>, chosen: String?, free: Long, phone: ThisPhone, onUse: (String) -> Unit, onDelete: (String) -> Unit, onDownload: (Offer) -> Unit, onEyes: (Eyes) -> Unit,
   onLink: (String) -> Boolean, onFile: () -> Unit, onCancel: (String) -> Unit, onBack: () -> Unit,
 ) = PageFrame("Models", onBack) {
-  if (installed.isNotEmpty() || arriving.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  if (installed.isNotEmpty() || others.isNotEmpty() || arriving.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     Heading("On this phone")
     for (m in installed) {
       var sure by remember { mutableStateOf(false) }
       Card({ onUse(m.file) }) {
-        Column(Modifier.weight(1f)) { Text(m.name, style = MaterialTheme.typography.bodyLarge); Quiet(size(m.bytes) + (if (Models.chatOnly(m.bytes)) " · chat only" else "") + if (m.file == chosen) " · in use" else " · tap to use") }
+        Column(Modifier.weight(1f)) { Text(m.name, style = MaterialTheme.typography.bodyLarge); Quiet(size(m.bytes + m.visionBytes) + (if (m.seesImages) " · sees images" else "") + (if (Models.chatOnly(m.bytes)) " · chat only" else "") + if (m.file == chosen) " · in use" else " · tap to use")
+          m.eyes?.takeIf { e -> arriving.none { it.file == e.file && it.problem == null } }?.let { e -> TextButton({ onEyes(e) }, contentPadding = PaddingValues(0.dp)) { Text("Add image recognition, ${size(e.bytes)}") } }
+        }
         if (m.file == chosen) Icon(Icons.Rounded.Check, "In use", tint = Done)
         IconButton({ sure = true }) { Icon(Icons.Rounded.Delete, "Delete", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
       }
-      if (sure) Sure("Delete this model?", "${m.name}, ${size(m.bytes)}. Your chats stay.", "Delete", { sure = false }) { sure = false; onDelete(m.file) }
+      if (sure) Sure("Delete this model?", "${m.name}, ${size(m.bytes + m.visionBytes)}. Your chats stay.", "Delete", { sure = false }) { sure = false; onDelete(m.file) }
+    }
+    for (o in others) Card(null) {
+      Column(Modifier.weight(1f)) { Text(o.file.removeSuffix(".gguf"), style = MaterialTheme.typography.bodyLarge); Quiet("${size(o.bytes)} · ${o.about}", lines = 3) }
+      IconButton({ onDelete(o.file) }) { Icon(Icons.Rounded.Delete, "Delete", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
     for (a in arriving) Card(null) {
       Column(Modifier.weight(1f), Arrangement.spacedBy(4.dp)) {
@@ -243,7 +251,7 @@ fun ModelsList(
     for (o in offers) Card(null) {
       val fit = remember(o, phone) { phone.fit(o) }
       Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
-        Text(o.name, style = MaterialTheme.typography.bodyLarge); Quiet("${size(o.bytes)} · ${o.about}", lines = 3)
+        Text(o.name, style = MaterialTheme.typography.bodyLarge); Quiet("${size(o.whole)} · ${o.about}", lines = 3)
         if (fit.note.isNotEmpty()) Text(fit.note, style = MaterialTheme.typography.bodySmall, color = when (fit) { is Fit.Yes -> Done; is Fit.Maybe -> Leaves; is Fit.No -> MaterialTheme.colorScheme.error })
       }
       if (fit !is Fit.No) TextButton({ onDownload(o) }) { Text("Download") }

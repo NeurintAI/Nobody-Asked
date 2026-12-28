@@ -47,6 +47,7 @@ class Exporter(private val files: ChatFiles) {
       add("tokens") { write(tokens) }
       add("memory") { memory.inputStream().use { it.copyTo(this) } }
     }
+    chat.messages.flatMap { it.pictures }.forEach { p -> files.picture(chat.id, p.id)?.let { add("pictures/${p.id}") { write(it) } } }
     val work = files.workspace(chat.id)
     work.walkTopDown().filter { it.isFile }.forEach { f -> add("workspace/" + f.relativeTo(work).path) { f.inputStream().use { it.copyTo(this) } } }
     finish()
@@ -72,6 +73,7 @@ class Exporter(private val files: ChatFiles) {
             // Used only if it belongs to the very same model file; otherwise the text is read again.
             name == "tokens" -> files.putTokens(id, zip.readBytes())
             name == "memory" -> files.putMemory(id, zip)
+            name.startsWith("pictures/") -> files.savePicture(id, name.removePrefix("pictures/"), zip.readBytes())
             name.startsWith("workspace/") && !name.endsWith("/") -> {
               val work = files.workspace(id)
               val file = java.io.File(work, name.removePrefix("workspace/"))
@@ -90,8 +92,8 @@ class Exporter(private val files: ChatFiles) {
   }
 
   companion object {
-    fun text(chat: Chat) = chat.title + "\n\n" + chat.messages.filter { it.text.isNotBlank() || it.files.isNotEmpty() || it.problem != null }.joinToString("\n\n") { m ->
-      (if (m.fromUser) "You:\n" else "Assistant:\n") + (m.files.map { "[File: ${it.name}]" } + listOfNotNull(m.text.ifBlank { null }, m.problem?.let { "[$it]" })).joinToString("\n")
+    fun text(chat: Chat) = chat.title + "\n\n" + chat.messages.filter { it.text.isNotBlank() || it.files.isNotEmpty() || it.pictures.isNotEmpty() || it.problem != null }.joinToString("\n\n") { m ->
+      (if (m.fromUser) "You:\n" else "Assistant:\n") + (m.pictures.map { "[Image: ${it.name}]" } + m.files.map { "[File: ${it.name}]" } + listOfNotNull(m.text.ifBlank { null }, m.problem?.let { "[$it]" })).joinToString("\n")
     } + "\n"
 
     private fun JsonObjectBuilder.head(chat: Chat) { put("chat", chat.title); put("exported", Instant.now().toString()) }
@@ -103,12 +105,15 @@ class Exporter(private val files: ChatFiles) {
       return parts.chunked(2).filter { it.size == 2 }.map { it[0] to it[1] }
     }
 
+    private val mark = Regex("\u001A[0-9a-f]{8}\u001A")
+    private fun imageless(text: String) = mark.replace(text, "[image]")
+
     fun seen(chat: Chat, seen: Seen?) = buildJsonObject {
       head(chat)
       if (seen != null) put("model", seen.model.substringAfterLast('/').substringBefore('|'))
       putJsonArray("messages") {
-        if (seen != null) messages(seen.bytes()).forEach { (role, text) -> addJsonObject { put("role", role); put("text", text) } }
-        else chat.messages.forEach { m -> addJsonObject { put("role", if (m.fromUser) "user" else "assistant"); put("text", m.forModel) } }
+        if (seen != null) messages(seen.bytes()).forEach { (role, text) -> addJsonObject { put("role", role); put("text", imageless(text)) } }
+        else chat.messages.forEach { m -> addJsonObject { put("role", if (m.fromUser) "user" else "assistant"); put("text", imageless(m.forModel(true))) } }
       }
       val agents = chat.messages.flatMap { it.steps }.filter { it.kind == Kind.AGENT }
       if (agents.isNotEmpty()) putJsonArray("agents") {

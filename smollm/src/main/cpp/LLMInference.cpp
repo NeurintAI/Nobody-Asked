@@ -1,4 +1,6 @@
 #include "LLMInference.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 #include <android/log.h>
 #include <cstring>
 #include <iomanip>
@@ -282,18 +284,143 @@ LLMInference::prefill(int maxTokens) {
     const std::string prompt = _formatChat(false);
     if (_kvText.compare(0, prompt.size(), prompt) == 0) return 0; // all read; more may follow from the last chat
     _setPrompt(prompt);
-    const int left = _promptTokens.size(), n = std::min(left, maxTokens);
+    const int left = _promptTokens.size();
     if (_kvTokens.size() + left >= llama_n_ctx(_ctx)) throw std::runtime_error("the instructions do not fit; raise Max tokens");
-    if (llama_decode(_ctx, llama_batch_get_one(_promptTokens.data(), n)) != 0) throw std::runtime_error("llama_decode() failed");
-    _evaluated(_promptTokens.data(), n);
-    return left - n;
+    return left - _readPart(_promptTokens.data(), left, maxTokens);
+}
+
+static constexpr char MARK = '\x1A';
+
+static bool pictureAt(const std::string &text, size_t at, int &id) {
+    if (at + 9 >= text.size() || text[at + 9] != MARK) return false;
+    for (size_t i = at + 1; i < at + 9; i++) if (!isxdigit((unsigned char) text[i])) return false;
+    id = (int) (std::stoul(text.substr(at + 1, 8), nullptr, 16) & 0x3FFFFFFF);
+    return true;
+}
+
+bool
+LLMInference::setVision(const char *path, int maxTokens) {
+    if (!_canRollBack) return false; // only with a chat format of ours and plain attention
+    _visionPath = path;
+    _pictureMax = maxTokens;
+    return true;
+}
+
+void
+LLMInference::addPicture(int id, std::vector<uint8_t> file, int tokens) {
+    if (file.empty() || _pictures.count(id)) return;
+    Picture &p = _pictures[id];
+    p.file = std::move(file); p.about = tokens;
+}
+
+void
+LLMInference::_forgetPictures() {
+    for (auto &[id, p] : _pictures) if (p.chunks) mtmd_input_chunks_free(p.chunks);
+    _pictures.clear();
+    if (_vision) mtmd_free(_vision); // large; loaded again with the next picture
+    _vision = nullptr;
+}
+
+LLMInference::Picture &
+LLMInference::_prepared(int id) {
+    Picture &p = _pictures[id];
+    if (p.places > 0) return p;
+    if (!p.file.empty() && !_visionPath.empty()) {
+        if (!_vision) {
+            mtmd_context_params params = mtmd_context_params_default();
+            params.use_gpu = false;
+            params.print_timings = false;
+            params.warmup = false;
+            params.n_threads = llama_n_threads(_ctx);
+            params.image_max_tokens = _pictureMax;
+            _vision = mtmd_init_from_file(_visionPath.c_str(), _model, params);
+            if (!_vision) throw std::runtime_error("the model's image file could not be loaded");
+            if (!mtmd_support_vision(_vision) || mtmd_decode_use_mrope(_vision)) {
+                mtmd_free(_vision);
+                _vision = nullptr;
+                throw std::runtime_error("images do not work with this model yet");
+            }
+        }
+        mtmd_bitmap *bitmap = mtmd_helper_bitmap_init_from_buf(_vision, p.file.data(), p.file.size(), false, mtmd_helper_init_opt_default()).bitmap;
+        if (!bitmap) throw std::runtime_error("the image could not be read");
+        const mtmd_bitmap *bitmaps[] = {bitmap};
+        const char *marker = mtmd_default_marker();
+        const mtmd_input_text text = {marker, strlen(marker), false, true};
+        p.chunks = mtmd_input_chunks_init();
+        const int status = mtmd_tokenize(_vision, p.chunks, &text, bitmaps, 1);
+        mtmd_bitmap_free(bitmap);
+        if (status != 0) {
+            mtmd_input_chunks_free(p.chunks);
+            p.chunks = nullptr;
+            throw std::runtime_error("the image could not be read");
+        }
+        p.places = (int) mtmd_helper_get_n_tokens(p.chunks);
+        p.file = {};
+    } else {
+        p.instead = tokenize(llama_model_get_vocab(_model), "[an image that is no longer available]", false);
+        p.places = (int) p.instead.size();
+    }
+    return p;
+}
+
+std::string
+LLMInference::_piece(llama_token token) const {
+    if (token >= 0) return tokenToPiece(llama_model_get_vocab(_model), token);
+    if (token == INSIDE) return "";
+    char mark[16];
+    snprintf(mark, sizeof(mark), "%c%08x%c", MARK, -(token + 2), MARK);
+    return mark;
+}
+
+std::vector<llama_token>
+LLMInference::_tokens(const std::string &text, bool start) {
+    const llama_vocab *vocab = llama_model_get_vocab(_model);
+    std::vector<llama_token> out;
+    auto add = [&](const std::string &part) {
+        const auto more = tokenize(vocab, part, start && out.empty());
+        out.insert(out.end(), more.begin(), more.end());
+    };
+    size_t from = 0;
+    for (size_t at = text.find(MARK); at != std::string::npos; at = text.find(MARK, at + 1)) {
+        int id;
+        if (at < from || !pictureAt(text, at, id)) continue;
+        if (at > from) add(text.substr(from, at - from));
+        const int places = _prepared(id).places;
+        out.push_back(-(2 + id));
+        out.insert(out.end(), places - 1, INSIDE);
+        from = at + 10;
+        at += 9;
+    }
+    if (from < text.size() || out.empty()) add(text.substr(from));
+    return out;
+}
+
+int
+LLMInference::_readPart(const llama_token *tokens, int n, int max) {
+    int count = 0;
+    if (tokens[0] < 0) {
+        Picture &p = _prepared(-(tokens[0] + 2));
+        count = p.places;
+        if (count > n) throw std::runtime_error("the image could not be read");
+        if (p.chunks) {
+            llama_pos next = 0;
+            const auto at = (llama_pos) _kvTokens.size();
+            if (mtmd_helper_eval_chunks(_vision, _ctx, p.chunks, at, 0, (int) llama_n_ubatch(_ctx), false, &next) != 0 || next != at + count)
+                throw std::runtime_error("the image could not be read");
+        } else if (llama_decode(_ctx, llama_batch_get_one(p.instead.data(), count)) != 0) throw std::runtime_error("llama_decode() failed");
+    } else {
+        while (count < std::min(n, max) && tokens[count] >= 0) count++;
+        if (llama_decode(_ctx, llama_batch_get_one(const_cast<llama_token *>(tokens), count)) != 0) throw std::runtime_error("llama_decode() failed");
+    }
+    _evaluated(tokens, count);
+    return count;
 }
 
 void
 LLMInference::_evaluated(const llama_token *tokens, int n) {
     const llama_vocab *vocab = llama_model_get_vocab(_model);
     for (int i = 0; i < n; i++) {
-        if (!(_kvTokens.empty() && tokens[i] == llama_vocab_bos(vocab))) _kvText += tokenToPiece(vocab, tokens[i]);
+        if (!(_kvTokens.empty() && tokens[i] == llama_vocab_bos(vocab))) _kvText += _piece(tokens[i]);
         _kvTokens.push_back(tokens[i]);
     }
 }
@@ -305,14 +432,14 @@ void
 LLMInference::_setPrompt(const std::string &prompt) {
     const llama_vocab *vocab = llama_model_get_vocab(_model);
     if (!_kvText.empty() && prompt.size() > _kvText.size() && prompt.compare(0, _kvText.size(), _kvText) == 0) {
-        _promptTokens = tokenize(vocab, prompt.substr(_kvText.size()), false);
+        _promptTokens = _tokens(prompt.substr(_kvText.size()), false);
         return;
     }
     // Go back to the last message boundary that both texts share.
     size_t keep = 0, at = 0;
     if (_canRollBack) {
         for (size_t i = 0; i < _kvTokens.size(); i++) {
-            const std::string piece = i == 0 && _kvTokens[0] == llama_vocab_bos(vocab) ? "" : tokenToPiece(vocab, _kvTokens[i]);
+            const std::string piece = i == 0 && _kvTokens[0] == llama_vocab_bos(vocab) ? "" : _piece(_kvTokens[i]);
             if (piece == _open) keep = i;
             if (prompt.compare(at, piece.size(), piece) != 0) break;
             at += piece.size();
@@ -320,10 +447,10 @@ LLMInference::_setPrompt(const std::string &prompt) {
     }
     if (keep > 1) {
         _rollBack(keep);
-        _promptTokens = tokenize(vocab, prompt.substr(_kvText.size()), false);
+        _promptTokens = _tokens(prompt.substr(_kvText.size()), false);
     } else {
         _forgetAll();
-        _promptTokens = tokenize(vocab, prompt);
+        _promptTokens = _tokens(prompt, true);
         // Some files leave the start token to the chat template, which we do not use.
         const llama_token bos = llama_vocab_bos(vocab);
         if (_chatTemplate != nullptr && strstr(_chatTemplate, "bos_token") != nullptr && bos != LLAMA_TOKEN_NULL && (_promptTokens.empty() || _promptTokens[0] != bos))
@@ -361,6 +488,7 @@ LLMInference::startOver() {
         _messages.clear();
     }
     _freeMessages(_messages);
+    _forgetPictures();
     llama_sampler_reset(_sampler);
     if (!_canRollBack) _forgetAll(); // otherwise the next prompt keeps the part it has in common
 }
@@ -435,7 +563,14 @@ LLMInference::loadMemory(const char *path, const std::vector<llama_token> &token
 
 int
 LLMInference::countTokens(const char *text) const {
-    return (int) tokenize(llama_model_get_vocab(_model), text, false).size();
+    const std::string all(text);
+    int id, pictures = 0;
+    for (size_t at = all.find(MARK); at != std::string::npos; at = all.find(MARK, at + 1)) {
+        if (!pictureAt(all, at, id)) continue;
+        const auto p = _pictures.find(id);
+        if (p != _pictures.end()) pictures += p->second.places ? p->second.places : p->second.about;
+    }
+    return (int) tokenize(llama_model_get_vocab(_model), all, false).size() + pictures;
 }
 
 LLMInference::Agent &
@@ -589,7 +724,7 @@ LLMInference::_rollBack(size_t tokens) {
     if (tokens >= _kvTokens.size()) return;
     const llama_vocab *vocab = llama_model_get_vocab(_model);
     size_t chars = 0;
-    for (size_t i = tokens; i < _kvTokens.size(); i++) chars += tokenToPiece(vocab, _kvTokens[i]).size();
+    for (size_t i = tokens; i < _kvTokens.size(); i++) chars += _piece(_kvTokens[i]).size();
     llama_memory_seq_rm(llama_get_memory(_ctx), 0, (llama_pos) tokens, -1);
     _kvTokens.resize(tokens);
     _kvText.resize(_kvText.size() - chars);
@@ -635,7 +770,8 @@ LLMInference::_guess() const {
     }
     if (best < MIN_MATCH) return {};
     const int count = std::min({n - from, MAX_GUESS, best < 5 ? 3 : MAX_GUESS});
-    return {text.begin() + from, text.begin() + from + count};
+    const auto start = text.begin() + from;
+    return {start, std::find_if(start, start + count, [](llama_token t) { return t < 0; })}; // never a picture
 }
 
 // Evaluates the pending tokens, with guesses if they are paying off, and fills _ready.
@@ -722,12 +858,12 @@ LLMInference::_isValidUtf8(const char *response) {
 
 int
 LLMInference::readPrompt(int maxTokens) {
-    if (!_ownFormat || !_batch || !_ready.empty() || _batch->n_tokens <= maxTokens) return 0;
+    if (!_ownFormat || !_batch || !_ready.empty()) return 0;
+    if (_batch->n_tokens <= maxTokens && std::none_of(_batch->token, _batch->token + _batch->n_tokens, [](llama_token t) { return t < 0; })) return 0;
     if (_kvTokens.size() + _batch->n_tokens > llama_n_ctx(_ctx)) throw std::runtime_error("context size reached");
-    if (llama_decode(_ctx, llama_batch_get_one(_batch->token, maxTokens)) != 0) throw std::runtime_error("llama_decode() failed");
-    _evaluated(_batch->token, maxTokens);
-    _batch->token += maxTokens;
-    _batch->n_tokens -= maxTokens;
+    const int n = _readPart(_batch->token, _batch->n_tokens, maxTokens);
+    _batch->token += n;
+    _batch->n_tokens -= n;
     return _batch->n_tokens;
 }
 
@@ -804,6 +940,7 @@ LLMInference::~LLMInference() {
     _freeMessages(_messages);
     for (int i = 0; i < MAX_AGENTS; i++) closeAgent(i);
     if (_agentBatch.token) llama_batch_free(_agentBatch);
+    _forgetPictures();
     if (_ctx) llama_free(_ctx);
     if (_model) llama_model_free(_model);
     delete _batch;

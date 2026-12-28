@@ -42,10 +42,13 @@ class PicturesTest {
     Message.user("What is the derivative of x ln x?"),
     Message(fromUser = false, parts = listOf(Part.Text("By the product rule:\n\n\\[\\frac{d}{dx}\\,x\\ln x = \\ln x + 1\\]\n\n| x | value |\n|---|---|\n| 1 | 1 |\n| 2 | 1.69 |")), seconds = 6, stats = Stats(48, 15.0f)))
 
+  private val sample by lazy { java.io.ByteArrayOutputStream().also { o -> Bitmap.createBitmap(900, 700, Bitmap.Config.ARGB_8888).also { b -> android.graphics.Canvas(b).run { drawColor(0xFFDDE7C7.toInt()); drawCircle(300f, 350f, 180f, android.graphics.Paint().apply { color = 0xFFCC4433.toInt() }) } }.compress(Bitmap.CompressFormat.JPEG, 90, o) }.toByteArray() }
   private val scenes: List<Pair<String, @Composable () -> Unit>> = listOf(
     "chat" to { Column { ModelButton(ModelState.Ready("m"), null, "MiniCPM5-15B-A2.5B.gguf", emptyList(), {}, {}); Box(Modifier.weight(1f)) { Messages(chat, null) } } },
     "files" to { Column { Box(Modifier.weight(1f)) { Messages(listOf(Message.user("Which of these rooms is cheaper?", listOf(Part.File("Hotel offer.pdf", "x", 5200), Part.File("Travel guide to Lisbon and the coast.epub", "x", 412_000, "n"))), chat[1]), null) }
-      Input(listOf(Attachment("Notes.docx", "x".repeat(2300)), Attachment("Big report.pdf"), Attachment("photo.zip", problem = "This kind of file cannot be read")), {}, {}, "", {}, false, false, true, { true }, {}) } },
+      Input(listOf(Attachment("Notes.docx", "x".repeat(2300)), Attachment("Big report.pdf"), Attachment("photo.zip", problem = "This kind of file cannot be read")), {}, {}, null, "", {}, false, false, true, { true }, {}) } },
+    "images" to { CompositionLocalProvider(LocalPictures provides { sample }) { Column { Box(Modifier.weight(1f)) { Messages(listOf(Message.user("What did the cake cost?", listOf(Part.Picture("a", "a", 900, 700, 280))), chat[1], Message.user("And these?", List(3) { Part.Picture("b$it", "b$it", 700, 900, 280) })), null) }
+      Input(listOf(Attachment("receipt.jpg", "", listOf(Shot("r", sample, 900, 700))), Attachment("Scan.pdf", "", List(4) { Shot("r", sample, 900, 700, true) })), {}, {}, Blind("MiniCPM5-2B cannot see images.", "Use gemma-4-E4B-it-Q4_0"), "", {}, false, false, true, { true }, {}) } } },
     "agents" to { Messages(chat.take(1), remember { live(Part.Text("I'll have three agents look these up."), agents, doing = "3 agents are working") }) },
     "ask-search" to { Column(Modifier.padding(top = 40.dp)) {
       Ask(Request(Permission.SEARCH, "weather Lisbon tomorrow", "", "", Sends("Exa; if it fails also Bing and Wikipedia", "weather Lisbon tomorrow"), null, listOf("Always" to Rule(Permission.SEARCH, level = Level.ALLOW))), 1, null) {}
@@ -54,8 +57,8 @@ class PicturesTest {
     "permissions" to { PermissionsPage(Settings(levels = mapOf(Permission.SEARCH to Level.ALLOW, Permission.PAGE to Level.OFF), folders = listOf(Folder("Documents", "u")), rules = listOf(Rule(Permission.READ, "Documents/Trips", Level.ALLOW))), {}, {}) },
     "settings" to { SettingsPage(Settings(), {}, {}) },
     "activity" to { ActivityList(listOf(Action(permission = Permission.SEARCH, what = "weather Lisbon tomorrow", sent = "Exa; if it fails also Bing and Wikipedia", by = "You allowed it", outcome = "Done", chat = "c"), Action(permission = Permission.WRITE, what = "Write Documents/a.txt", by = "You refused", outcome = "Not done", chat = "c")), mapOf("c" to "Weather"), {}, {}) },
-    "models" to { ModelsList(listOf(ModelFile("MiniCPM5-15B-A2.5B.gguf", 8_550_000_000)), listOf(Arriving("MiniCPM5-2B-imatrix-Q4_K_M.gguf", 600_000_000, 1_561_325_344, speed = 14_300_000)), "MiniCPM5-15B-A2.5B.gguf", 91_000_000_000, ThisPhone("Other", setOf("i8mm", "asimddp", "asimdhp"), 16_000_000_000), {}, {}, {}, { true }, {}, {}, {}) },
-    "models-other" to { ModelsList(emptyList(), emptyList(), null, 91_000_000_000, ThisPhone("SM8750", setOf("i8mm", "asimddp", "asimdhp"), 11_600_000_000), {}, {}, {}, { true }, {}, {}, {}) },
+    "models" to { ModelsList(listOf(ModelFile("MiniCPM5-15B-A2.5B.gguf", 8_550_000_000), ModelFile("gemma-4-E4B-it-Q4_0.gguf", 4_590_807_392, "v", 559_874_848), ModelFile("gemma-4-E2B-it-Q4_0.gguf", 2_841_481_184, eyes = Models.offers[3].eyes)), listOf(OtherFile("flux-schnell-Q4_0.gguf", 6_700_000_000, "Makes images. This app cannot run such models yet.")), listOf(Arriving("MiniCPM5-2B-imatrix-Q4_K_M.gguf", 600_000_000, 1_561_325_344, speed = 14_300_000)), "MiniCPM5-15B-A2.5B.gguf", 91_000_000_000, ThisPhone("Other", setOf("i8mm", "asimddp", "asimdhp"), 16_000_000_000), {}, {}, {}, {}, { true }, {}, {}, {}) },
+    "models-other" to { ModelsList(emptyList(), emptyList(), emptyList(), null, 91_000_000_000, ThisPhone("SM8750", setOf("i8mm", "asimddp", "asimdhp"), 11_600_000_000), {}, {}, {}, {}, { true }, {}, {}, {}) },
     "export" to { Column(Modifier.padding(24.dp)) { ExportChoices(Export.SEEN, false, {}, {}) } },
   )
 

@@ -250,17 +250,17 @@ index 6624398..a23c10f 100644
 +// Model files whose weights are stored already repacked, so they can be used straight from the mapped file.
 +// The layout depends on the CPU: the file records it and the loader compares it with ggml_cpu_prepack_layout().
 +static bool ggml_cpu_prepacked = false;
-+extern "C" GGML_BACKEND_API void ggml_cpu_set_prepacked(bool on) { ggml_cpu_prepacked = on; }
-+extern "C" GGML_BACKEND_API const char * ggml_cpu_prepack_layout(void) {
++extern "C" { GGML_BACKEND_API void ggml_cpu_set_prepacked(bool on) { ggml_cpu_prepacked = on; } }
++extern "C" { GGML_BACKEND_API const char * ggml_cpu_prepack_layout(void) {
 +    return ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8() ? "arm-i8mm-1" : "none";
-+}
++} }
 +// Weights that prepacking covers: layer matrices and the output layer, never the token embeddings.
-+extern "C" GGML_BACKEND_API bool ggml_cpu_is_prepacked(const struct ggml_tensor * t) {
++extern "C" { GGML_BACKEND_API bool ggml_cpu_is_prepacked(const struct ggml_tensor * t) {
 +    const size_t n = strlen(t->name);
 +    return t->op == GGML_OP_NONE && n > 7 && strcmp(t->name + n - 7, ".weight") == 0 &&
 +           (strncmp(t->name, "blk.", 4) == 0 || strcmp(t->name, "output.weight") == 0) &&
 +           (ggml_n_dims(t) == 2 || ggml_n_dims(t) == 3) && ggml_repack_get_optimal_repack_type(t) != nullptr;
-+}
++} }
 +
  namespace ggml::cpu::repack {
  class extra_buffer_type : ggml::cpu::extra_buffer_type {

@@ -1,6 +1,8 @@
 package ai.neurint.agent
 
 import androidx.compose.runtime.Immutable
+import ai.neurint.agent.data.Content
+import ai.neurint.agent.data.Pictures
 import ai.neurint.agent.data.Action
 import ai.neurint.agent.data.Attachment
 import ai.neurint.agent.data.Part
@@ -67,7 +69,7 @@ class Session(
   /** Everything the model did or tried to do, newest first. */
   val actions: StateFlow<List<Action>> = log
   private val gate = Gate({ settings.current.value }, { files.log(it); log.value = files.actions() }, ::ask, { rule -> settings.change { it.copy(rules = it.rules - rule + rule) } })
-  val engine = Engine(files, stateDir, gate, toolbox, cannotRun)
+  val engine = Engine(files, stateDir, gate, toolbox, cannotRun, models::vision)
 
   private val screen = MutableStateFlow(Shown(Chat()))
   val shown: StateFlow<Shown> = screen
@@ -138,15 +140,19 @@ class Session(
     }
   }
 
-  /** [read] gets the text out of the file. */
-  fun attach(name: String, read: () -> String) {
+  /** [read] gets the text or the images out of the file. */
+  fun attach(name: String, read: () -> Content) {
     val a = Attachment(name)
     adding.update { it + a }
     scope.launch {
-      val done = withContext(Dispatchers.IO) { runCatching(read) }.fold({ a.copy(text = it) }, { a.copy(problem = (it as? IllegalStateException ?: it as? IllegalArgumentException)?.message ?: "This file cannot be read") })
+      val done = withContext(Dispatchers.IO) { runCatching(read) }.fold({ a.copy(text = it.text, shots = it.shots) }, { a.copy(problem = (it as? IllegalStateException ?: it as? IllegalArgumentException)?.message ?: "This file cannot be read") })
       adding.update { l -> l.map { if (it.id == a.id) done else it } }
     }
   }
+  /** An image of a chat. */
+  suspend fun picture(chat: String, id: String): ByteArray? = withContext(Dispatchers.IO) { files.picture(chat, id) }
+  /** The chosen model, once the files have been looked up. */
+  private fun chosen() = models.installed.value?.firstOrNull { it.file == settings.current.value.model }
   fun detach(id: String) = adding.update { l -> l.filter { it.id != id } }
 
   /** Something from another app gets a chat of its own. */
@@ -158,16 +164,32 @@ class Session(
     val before = screen.value.chat
     val added = adding.value
     if (text.isBlank() && added.none { it.text != null } || added.any { it.loading } || writing.value != null || screen.value.loading || file == null) return false
-    val whole = added.filter { it.text != null }
+    val shots = added.flatMap { it.shots }
+    if (shots.isNotEmpty() && chosen()?.seesImages != true) return false // the page says why
+    val whole = added.filter { it.text != null && it.shots.isEmpty() }
     adding.value = emptyList()
-    var question = Message.user(text.trim(), whole.map { Part.File(it.name, "", it.text!!.length) })
-    var chat = before.copy(title = before.title.ifEmpty { title(text.ifBlank { whole.first().name }) }, updated = System.currentTimeMillis(), messages = before.messages + question)
+    var question = Message.user(text.trim(), shots.map { Part.Picture(it.name) } + whole.map { Part.File(it.name, "", it.text!!.length) })
+    var chat = before.copy(title = before.title.ifEmpty { title(text.ifBlank { shots.firstOrNull()?.name ?: whole.first().name }) }, updated = System.currentTimeMillis(), messages = before.messages + question)
     val now = Ongoing(chat, LiveReply())
     writing.value = now
     screen.value = Shown(chat, now.live)
     onReply(true)
     val ready = prepare
+    var failedToAdd: String? = null
     reply = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+      if (shots.isNotEmpty()) {
+        val pictures = withContext(NonCancellable + Dispatchers.Default) {
+          runCatching {
+            val s = settings.current.value
+            shots.zip(Pictures.share(shots, s.detail, s.context)).map { (shot, tokens) -> Pictures.fit(shot, tokens).let { (p, jpeg) -> files.savePicture(chat.id, p.id, jpeg); p } }
+          }
+        }
+        question = question.copy(parts = pictures.getOrDefault(emptyList()) + question.parts.filter { it !is Part.Picture })
+        chat = chat.copy(messages = before.messages + question)
+        writing.value = Ongoing(chat, now.live)
+        screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
+        pictures.exceptionOrNull()?.let { e -> failedToAdd = e.message ?: "The images could not be saved" }
+      }
       val earlier = before.messages.flatMap { it.files }
       if (whole.isNotEmpty() || earlier.any { it.note.isNotEmpty() }) {
         val needed = withContext(NonCancellable + Dispatchers.Default) { // not lost if it is stopped now
@@ -177,7 +199,7 @@ class Session(
           val old = if (new.isNotEmpty()) emptyList() else earlier.filter { it.note.isNotEmpty() }.map { it.name }.distinct()
           new + old.mapNotNull { n -> runCatching { workspace.open(listOf(n))?.use { it.readBytes().decodeToString() } }.getOrNull()?.let { passages(n, it, text, 5000 / old.size, false) } }
         }
-        question = question.copy(parts = needed + question.parts.filter { it !is Part.File })
+        question = question.copy(parts = question.parts.filter { it is Part.Picture } + needed + question.parts.filter { it is Part.Text })
         chat = chat.copy(messages = before.messages + question)
         writing.value = Ongoing(chat, now.live)
         screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
@@ -186,7 +208,7 @@ class Session(
       var done: Message? = null
       try {
         ready?.join()
-        done = engine.reply(before, question, now.live, file, settings.current.value)
+        done = if (failedToAdd != null) now.live.finish(failedToAdd) else engine.reply(before, question, now.live, file, settings.current.value)
       } finally {
         withContext(NonCancellable) {
           saver.cancel(); saver.join()

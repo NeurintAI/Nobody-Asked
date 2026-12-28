@@ -20,6 +20,9 @@ class SmolLM {
 
         private const val TAG = "SmolLM"
 
+        /** Stands for an image in a message. Numbers are below 2^30. */
+        fun mark(id: Int) = "\u001A%08x\u001A".format(id)
+
         init {
             val cpuFeatures = getCPUFeatures()
             val hasFp16 = cpuFeatures.contains("fp16") || cpuFeatures.contains("fphp")
@@ -198,6 +201,12 @@ class SmolLM {
     fun loadMemory(path: String, tokens: IntArray): Boolean = native { loadMemory(it, path, tokens) }
     fun countTokens(text: String): Int = native { countTokens(it, text) }
 
+    /** The model's vision file, read with the first image. An image takes at most [maxTokens]. False if this model cannot use one. */
+    fun setVision(path: String, maxTokens: Int): Boolean = native { setVision(it, path, maxTokens) }
+
+    /** An image for messages that contain [mark] of its number. A JPEG or PNG [file] that takes about this many [tokens]. Forgotten with [startOver]. */
+    fun addPicture(id: Int, file: ByteArray, tokens: Int) = native { addPicture(it, id, file, tokens) }
+
     /** Keeps what has been read so far in a file, for [loadState] after the same instructions were added again. */
     fun saveState(path: String): Boolean = native { saveState(it, path) }
     fun loadState(path: String): Boolean = native { loadState(it, path) }
@@ -293,6 +302,8 @@ class SmolLM {
     private external fun saveMemory(modelPtr: Long, path: String): IntArray
     private external fun loadMemory(modelPtr: Long, path: String, tokens: IntArray): Boolean
     private external fun countTokens(modelPtr: Long, text: String): Int
+    private external fun setVision(modelPtr: Long, path: String, maxTokens: Int): Boolean
+    private external fun addPicture(modelPtr: Long, id: Int, file: ByteArray, tokens: Int)
     private external fun saveState(modelPtr: Long, path: String): Boolean
     private external fun loadState(modelPtr: Long, path: String): Boolean
     private external fun room(modelPtr: Long): Int

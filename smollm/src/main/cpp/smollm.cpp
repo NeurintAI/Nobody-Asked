@@ -265,3 +265,18 @@ Java_com_jegly_offlineLLM_smollm_SmolLM_benchModel(JNIEnv* env, jobject /*unused
     std::string result       = llmInference->benchModel(pp, tg, pl, nr);
     return env->NewStringUTF(result.c_str());
 }
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_setVision(JNIEnv* env, jobject thiz, jlong modelPtr, jstring path, jint maxTokens) {
+    const char* chars = env->GetStringUTFChars(path, nullptr);
+    const bool  ok    = reinterpret_cast<LLMInference*>(modelPtr)->setVision(chars, maxTokens);
+    env->ReleaseStringUTFChars(path, chars);
+    return ok;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_jegly_offlineLLM_smollm_SmolLM_addPicture(JNIEnv* env, jobject thiz, jlong modelPtr, jint id, jbyteArray file, jint tokens) {
+    std::vector<uint8_t> data(env->GetArrayLength(file));
+    env->GetByteArrayRegion(file, 0, (jsize) data.size(), (jbyte*) data.data());
+    reinterpret_cast<LLMInference*>(modelPtr)->addPicture(id, std::move(data), tokens);
+}

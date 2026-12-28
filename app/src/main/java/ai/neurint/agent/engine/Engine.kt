@@ -63,6 +63,8 @@ class Engine(
   private val toolbox: (Settings, String) -> List<Tool>,
   /** Why models cannot run on this phone at all, or null. */
   private val cannotRun: () -> String? = { null },
+  /** The file with which this model sees images, if there is one. */
+  private val vision: (File) -> File? = { null },
 ) {
   private val states = MutableStateFlow<ModelState>(ModelState.None)
   val state: StateFlow<ModelState> = states
@@ -70,8 +72,8 @@ class Engine(
   /** How far an opened chat has been read, or null. */
   val reading: StateFlow<Float?> = reads
 
-  private data class Loaded(val file: File, val temperature: Float, val context: Int) {
-    val key = "$FORMAT|${file.path}|${file.length()}|${file.lastModified()}"
+  private data class Loaded(val file: File, val temperature: Float, val context: Int, val vision: File?) {
+    val key = "$FORMAT|${file.path}|${file.length()}|${file.lastModified()}" + vision?.let { "|${it.name}|${it.length()}" }.orEmpty()
   }
 
   private val turn = Mutex()
@@ -79,6 +81,7 @@ class Engine(
   private var loaded: Loaded? = null
   private var format: ToolFormat? = null
   private var tools: List<Tool> = emptyList()
+  private var sees = false
 
   // The chat that the model has in its memory
   private var chatId: String? = null
@@ -109,7 +112,10 @@ class Engine(
         settle(model, chat, settings)
         readAhead(model) { p -> if (p != null) live.now("Reading the chat", p) }
         try {
-          val asked = newDate?.let { "($it)\n\n${question.forModel}" } ?: question.forModel
+          check(sees || question.pictures.isEmpty()) { "This model cannot see images. Choose another model." }
+          show(model, chat.id, listOf(question))
+          val text = question.forModel(sees)
+          val asked = newDate?.let { "($it)\n\n$text" } ?: text
           newDate = null
           converse(model, asked, live, meter, settings, Place(chat.id, chat.messages + question), said = question.text)
         } catch (e: CancellationException) {
@@ -144,7 +150,7 @@ class Engine(
   }
 
   private suspend fun load(file: File, settings: Settings): SmolLM {
-    val wanted = Loaded(file, settings.temperature, settings.context)
+    val wanted = Loaded(file, settings.temperature, settings.context, vision(file))
     llm?.let { if (loaded == wanted) return it }
     val name = file.nameWithoutExtension
     states.value = ModelState.Loading(name, System.currentTimeMillis())
@@ -161,6 +167,7 @@ class Engine(
           numThreads = Runtime.getRuntime().availableProcessors().coerceAtMost(8),
         ))
         format = ToolFormat.of(model.chatTemplate)
+        sees = wanted.vision?.let { model.setVision(it.path, MOST_FOR_IMAGE) } ?: false
         llm = model
         loaded = wanted
         states.value = ModelState.Ready(name)
@@ -214,11 +221,17 @@ class Engine(
     }
     if (ids.isNotEmpty() && !reopen(model, chat, ids)) {
       val room = settings.context - model.countTokens(wanted) - minOf(2048, settings.context / 4)
-      Prompts.recall(chat.messages, room, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.forModel) else model.addAssistantMessage(it.text) }
+      show(model, chat.id, chat.messages)
+      Prompts.recall(chat.messages, room, sees, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.forModel(sees)) else model.addAssistantMessage(it.text) }
     }
     known = ids
     chatId = chat.id
     unsaved = false
+  }
+
+  /** Gives the model the images in these messages. */
+  private fun show(model: SmolLM, chat: String, messages: List<Message>) {
+    if (sees) for (p in messages.flatMap { it.pictures }) files.picture(chat, p.id)?.let { model.addPicture(p.number, it, p.tokens) }
   }
 
   /** Takes up a chat from disk, with all that its searches found. False if that was with another model or other instructions. */
@@ -226,6 +239,7 @@ class Engine(
     val seen = files.loadSeen(chat.id) ?: return false
     if (seen.model != loaded!!.key || seen.messageIds != ids || Prompts.undated(seen.system) != Prompts.undated(system)) return false
     if (!model.importMessages(seen.bytes())) return false
+    show(model, chat.id, chat.messages)
     if (seen.system != system) newDate = Prompts.dateIn(system)
     files.loadMemory(chat.id, memory(model), loaded!!.key)
     return true
@@ -257,8 +271,9 @@ class Engine(
   /** The chat a call comes from, and what has been read in it: text from the web, or the user's own files. */
   private class Place(val chat: String, messages: List<Message>) {
     private val steps = messages.flatMap { it.steps }.let { s -> s + s.flatMap { it.steps } }
+    val looks = messages.last().pictures.isNotEmpty()
     @Volatile var web = steps.any { (it.kind == Kind.SEARCH || it.kind == Kind.PAGE) && it.state == StepState.DONE }
-    @Volatile var personal = steps.any { it.personal } || messages.any { it.files.isNotEmpty() }
+    @Volatile var personal = steps.any { it.personal } || messages.any { it.files.isNotEmpty() || it.pictures.isNotEmpty() }
   }
 
   /** An agent at work; [others] counts all that are, as they share the free memory. */
@@ -288,7 +303,7 @@ class Engine(
       var reply = ""
       var stopped = false
       meter.pause()
-      val what = if (round > 1) "Reading what it found" else if (helper != null) "Reading the task" else "Reading your message"
+      val what = if (round > 1) "Reading what it found" else if (helper != null) "Reading the task" else if (place.looks) "Looking at the image" else "Reading your message"
       now(what)
       if (helper == null) live.newText()
       var told = ""
@@ -408,6 +423,8 @@ class Engine(
     private const val ROOM_FOR_MORE = 2500  // tokens: one more result and the answer
     private const val ROOM_FOR_AGENT = 3000 // tokens: a search or two and its result
     private const val MAX_SHOWN = 8000
+    /** Tokens. Images are made smaller before, see [ai.neurint.agent.data.Pictures]. */
+    const val MOST_FOR_IMAGE = 1120
     private const val FORMAT = 1 // change when llama.cpp or the chat format changes, so that everything is read again
 
     private fun hash(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
