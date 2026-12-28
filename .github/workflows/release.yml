@@ -1,0 +1,28 @@
+name: Release
+
+# Publishes an APK that was built and signed beforehand. Push it to the branch "release-files", then push the tag.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Get the files
+        run: |
+          for f in "NobodyAsked-${TAG#v}.apk" SHA256SUMS notes.md; do
+            gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/$f?ref=release-files" > "$f"
+          done
+          sha256sum --check SHA256SUMS
+      - name: Create the release
+        run: gh release create "$TAG" --verify-tag --title "Nobody Asked ${TAG#v}" --notes-file notes.md "NobodyAsked-${TAG#v}.apk" SHA256SUMS
+      - name: Remove the temporary branch
+        run: gh api -X DELETE "repos/$GH_REPO/git/refs/heads/release-files"

@@ -172,6 +172,7 @@ class Models(context: Context, private val scope: CoroutineScope) {
     val offers = listOf(
       Offer("MiniCPM5 15B, optimized", "Highest quality. Optimized by Neurint for the Tensor G6.", "https://huggingface.co/Neurint/MiniCPM5-15B-A2.5B-Tensor-G6-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Tensor-G6-Q4_K_M.gguf", 8_553_591_808, 16 * GB, "Tensor G6"),
       Offer("MiniCPM5 15B", "Highest quality. The original version by OpenBMB.", "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", 9_115_883_936, 16 * GB),
+      Offer("Gemma 4 E2B", "Fast, with solid quality. By Google.", "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf", 2_841_481_184, 8 * GB),
       Offer("MiniCPM5 2B", "Small and fast, for simple questions.", "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf", 1_561_318_368, 6 * GB),
     )
   }

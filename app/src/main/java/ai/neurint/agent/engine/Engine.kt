@@ -301,7 +301,7 @@ class Engine(
           if (pieces++ % 5 == 0) meter.current().let { s -> if (helper == null) live.stats(s) else live.change(helper.step) { it.copy(stats = s) } }
           val doing = when {
             format != null && format.open in reply -> "Deciding what to do next"
-            reply.lastIndexOf("<think>") > reply.lastIndexOf("</think>") -> "Thinking"
+            reply.lastIndexOf("<think>") > reply.lastIndexOf("</think>") || reply.lastIndexOf("<|channel>") > reply.lastIndexOf("<channel|>") -> "Thinking"
             else -> "Writing"
           }
           if (doing != said) { said = doing; now(doing) }
@@ -346,9 +346,10 @@ class Engine(
             .forEachIndexed { k, job -> job.await().let { (result, own) -> results[jobs[k]] = result; sources.add(own) } }
         }
       }
-      message = ToolFormat.results(results.map { it.toString() })
-      message += if (room() - model.countTokens(message) < ROOM_FOR_MORE) budget.full() else budget.hint()
-      forbid(if (budget.spent) format!!.open else "")
+      val given = results.map { it!! }
+      val note = if (room() - model.countTokens(format!!.results(calls, given, "")) < ROOM_FOR_MORE) budget.full() else budget.hint()
+      message = format.results(calls, given, note)
+      forbid(if (budget.spent) format.open else "")
     }
     error("not reached")
   }

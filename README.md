@@ -8,13 +8,16 @@ A private AI agent for Android. The model runs on your device, and nothing happe
 - **Transparent:** you see what leaves the device and where it goes, and every action is logged.
 - **Open:** use any compatible GGUF model, and export your chats at any time.
 
+## Install
+Download the APK from [Releases](https://github.com/NeurintAI/Nobody-Asked/releases), or add `https://github.com/NeurintAI/Nobody-Asked` to [Obtainium](https://obtainium.imranr.dev) for automatic updates.
+
 ## Requirements
 - Android 15 or later
 - A 64-bit Arm processor with i8mm support
 - Memory for the model you choose; the app checks this before a download
 
 ## Models
-Models can be downloaded in the app, added by link, or imported from a file. The app offers [MiniCPM5](https://huggingface.co/openbmb) by OpenBMB in several sizes, including a [version optimized by Neurint](https://huggingface.co/Neurint/MiniCPM5-15B-A2.5B-Tensor-G6-GGUF).
+Models can be downloaded in the app, added by link, or imported from a file. The app offers [MiniCPM5](https://huggingface.co/openbmb) by OpenBMB in several sizes, with [versions optimized by Neurint](https://huggingface.co/Neurint), and [Gemma 4](https://huggingface.co/google/gemma-4-E2B-it) E2B by Google.
 
 ## Permissions
 Each kind of action can be set to Off, Ask or Allow. Rules make exceptions for a site, folder, file or app, for one chat or for all.

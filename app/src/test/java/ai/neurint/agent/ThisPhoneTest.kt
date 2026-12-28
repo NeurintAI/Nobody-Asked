@@ -8,7 +8,7 @@ class ThisPhoneTest {
   private val good = setOf("i8mm", "asimddp", "asimdhp", "sve")
   private val fast = Models.offers.first { it.chip != null }
   private val standard = Models.offers[1]
-  private val small = Models.offers[2]
+  private val small = Models.offers.minBy { it.bytes }
   private fun phone(chip: String, features: Set<String>, gigabytes: Double) = ThisPhone(chip, features, (gigabytes * 1e9).toLong())
 
   @Test fun offersWhatFits() {

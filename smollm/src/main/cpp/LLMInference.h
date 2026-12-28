@@ -70,7 +70,8 @@ private:
     llama_batch g_batch;
 
     bool _ownFormat = false;       // chat format below instead of the built-in templates
-    std::string _system, _noThink;
+    std::string _system, _noThink, _open = "<|im_start|>", _close = "<|im_end|>\n", _results;
+    bool _isResults(const char *text) const;
     std::vector<llama_token> _kvTokens; // tokens already evaluated into the context memory
     std::string _formatChat(bool reply = true) const;
     std::string _kvText;                // the same as text

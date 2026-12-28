@@ -3,6 +3,7 @@ package ai.neurint.agent.engine
 import ai.neurint.agent.tools.Call
 import ai.neurint.agent.tools.Tool
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -23,10 +24,13 @@ enum class ToolFormat(val open: String, private val rules: String) {
   /** Newer Qwen models. */
   XML("<tool_call>",
     "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n" +
-      "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>");
+      "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>"),
+  /** Gemma 4. Its texts stand between marks instead of quotes, and results belong to the model's own turn. */
+  GEMMA("<|tool_call>", "");
 
   fun systemPrompt(base: String, tools: List<Tool>) =
-    (base + "\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
+    if (this == GEMMA) base.trim() + tools.joinToString("") { Gemma.declare(it) }
+    else (base + "\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
       tools.joinToString("\n") { it.spec().toString() } + "\n</tools>\n\n" + rules).trim()
 
   fun parse(reply: String): List<Call> = when (this) {
@@ -39,8 +43,14 @@ enum class ToolFormat(val open: String, private val rules: String) {
         Call(call.getValue("name").jsonPrimitive.content, call["arguments"]?.jsonObject.orEmpty().mapValues { (_, v) -> (v as? JsonPrimitive)?.content ?: v.toString() })
       }.getOrNull()
     }.toList()
+    GEMMA -> Gemma.calls(reply)
     XML -> xmlCall.findAll(reply).map { f -> Call(f.groupValues[1].trim(), xmlParam.findAll(f.groupValues[2]).associate { it.groupValues[1].trim() to it.groupValues[2].trim() }) }.toList()
   }
+
+  /** What the model gets back for [calls]. The [note] is for the model only. */
+  fun results(calls: List<Call>, results: List<JsonObject>, note: String): String =
+    if (this == GEMMA) results.mapIndexed { i, r -> Gemma.result(calls[i].name, if (i == results.lastIndex && note.isNotBlank()) JsonObject(r + ("note" to JsonPrimitive(note.trim()))) else r) }.joinToString("")
+    else results.joinToString("\n") { "<tool_response>\n$it\n</tool_response>" } + note
 
   /** The part of a reply to show: nothing from a tool call, not even one that is just starting. */
   fun visible(reply: String): String {
@@ -60,6 +70,7 @@ enum class ToolFormat(val open: String, private val rules: String) {
 
     /** Null if we do not know the model's way of calling tools; it can still chat. */
     fun of(template: String): ToolFormat? = when {
+      "<|turn>" in template && "<|tool_call>" in template -> GEMMA
       "<|im_start|>" !in template || "<tool_response>" !in template -> null
       "<function name=" in template -> MINICPM
       "<function=" in template -> XML
@@ -67,13 +78,11 @@ enum class ToolFormat(val open: String, private val rules: String) {
       else -> null
     }
 
-    fun results(results: List<String>) = results.joinToString("\n") { "<tool_response>\n$it\n</tool_response>" }
-
-    private val markers = Regex("<\\|im_start\\|>(system|user|assistant)?\\n?|<\\|im_end\\|>|<\\|endoftext\\|>|<\\|eot_id\\|>|<end_of_turn>|<think>.*?(</think>|$)", RegexOption.DOT_MATCHES_ALL)
+    private val markers = Regex("<\\|im_start\\|>(system|user|assistant)?\\n?|<\\|im_end\\|>|<\\|endoftext\\|>|<\\|eot_id\\|>|<end_of_turn>|<turn\\|>|<\\|channel>.*?(<channel\\|>|$)|<think>.*?(</think>|$)", RegexOption.DOT_MATCHES_ALL)
 
     /** Without control marks and thinking. */
     fun clean(raw: String) = raw.replace(markers, "").trim()
 
-    val stops = listOf("<|im_end|>", "<|eot_id|>", "<|endoftext|>", "<|im_start|>", "<end_of_turn>")
+    val stops = listOf("<|im_end|>", "<|eot_id|>", "<|endoftext|>", "<|im_start|>", "<end_of_turn>", "<turn|>", "<|turn>", "<|tool_response>")
   }
 }

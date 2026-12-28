@@ -145,6 +145,11 @@ LLMInference::loadModel(const char *model_path, float minP, float temperature, f
         if (strstr(_chatTemplate, "<think>") != nullptr) _noThink = "<think>\n\n</think>\n\n";
         _ownFormat = true;
     }
+    // Gemma 4. It thinks only if asked to.
+    if (!_ownFormat && _chatTemplate != nullptr && strstr(_chatTemplate, "<|turn>") != nullptr) {
+        _system = ""; _open = "<|turn>"; _close = "<turn|>\n"; _results = "<|tool_response>";
+        _ownFormat = true;
+    }
     // Qwen4 keeps a running state that cannot go back; MiniCPM5 has plain attention.
     _canRollBack = _ownFormat && !llama_model_is_recurrent(_model) && !llama_model_is_hybrid(_model);
 
@@ -195,7 +200,7 @@ LLMInference::startCompletion(const char *query) {
     _cacheResponseTokens.clear();
     
     std::string queryString(query);
-    if (queryString.find("<turn|") != std::string::npos || queryString.find("<start_of_turn>") != std::string::npos) {
+    if (!_ownFormat && (queryString.find("<turn|") != std::string::npos || queryString.find("<start_of_turn>") != std::string::npos)) {
          _promptTokens = tokenize(llama_model_get_vocab(_model), queryString);
     } else {
         addChatMessage(query, "user");
@@ -252,12 +257,23 @@ LLMInference::startCompletion(const char *query) {
 std::string
 LLMInference::_formatChat(bool reply) const {
     std::string out = _system;
-    for (const auto &msg : _messages) {
-        out += std::string("<|im_start|>") + msg.role + "\n";
-        if (strcmp(msg.role, "assistant") == 0) out += _noThink;
-        out += std::string(msg.content) + "<|im_end|>\n";
+    bool open = false; // the model's turn goes on after tool results
+    for (size_t i = 0; i < _messages.size(); i++) {
+        const auto &msg = _messages[i];
+        const bool own = _assistantRole == msg.role;
+        if (_isResults(msg.content)) { out += msg.content; open = true; continue; }
+        if (!(own && open)) out += (open ? _close : "") + _open + msg.role + "\n" + (own ? _noThink : "");
+        out += msg.content;
+        open = own && i + 1 < _messages.size() && _isResults(_messages[i + 1].content);
+        if (!open) out += _close;
     }
-    return reply ? out + "<|im_start|>assistant\n" + _noThink : out;
+    return reply && !open ? out + _open + _assistantRole + "\n" + _noThink : out;
+}
+
+// Some models read tool results inside their own turn, others as a message from the user.
+bool
+LLMInference::_isResults(const char *text) const {
+    return !_results.empty() && strncmp(text, _results.c_str(), _results.size()) == 0;
 }
 
 int
@@ -297,7 +313,7 @@ LLMInference::_setPrompt(const std::string &prompt) {
     if (_canRollBack) {
         for (size_t i = 0; i < _kvTokens.size(); i++) {
             const std::string piece = i == 0 && _kvTokens[0] == llama_vocab_bos(vocab) ? "" : tokenToPiece(vocab, _kvTokens[i]);
-            if (piece == "<|im_start|>") keep = i;
+            if (piece == _open) keep = i;
             if (prompt.compare(at, piece.size(), piece) != 0) break;
             at += piece.size();
         }
@@ -437,7 +453,7 @@ LLMInference::_special(const char *text) const {
 std::string
 LLMInference::_instructions() const {
     std::string out = _system;
-    if (!_messages.empty() && strcmp(_messages[0].role, "system") == 0) out += std::string("<|im_start|>system\n") + _messages[0].content + "<|im_end|>\n";
+    if (!_messages.empty() && strcmp(_messages[0].role, "system") == 0) out += _open + "system\n" + _messages[0].content + _close;
     return out;
 }
 
@@ -473,7 +489,8 @@ LLMInference::openAgent() {
 void
 LLMInference::askAgent(int id, const char *query) {
     Agent &a = _agent(id);
-    const std::string text = std::string(a.asked ? "<|im_end|>\n" : "") + "<|im_start|>user\n" + query + "<|im_end|>\n<|im_start|>assistant\n" + _noThink;
+    const std::string text = a.asked && _isResults(query) ? std::string(query)
+            : (a.asked ? _close : "") + _open + "user\n" + query + _close + _open + _assistantRole + "\n" + _noThink;
     const auto more = tokenize(llama_model_get_vocab(_model), text, false);
     a.pending.insert(a.pending.end(), more.begin(), more.end());
     a.pieces.clear();

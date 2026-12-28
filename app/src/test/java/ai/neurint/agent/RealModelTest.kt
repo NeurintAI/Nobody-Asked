@@ -69,7 +69,7 @@ abstract class RealModel(private val path: String?, name: String) {
   }
 
   @Test fun agentsWorkForTheChat() {
-    if (path == null || "15B" !in path) return
+    if (path == null || ("15B" !in path && "gemma-4" !in path)) return
     val chat = ask(Chat(), "Use two agents: one finds the height of the Zorblax Tower, the other the height of the Quibble Tower. Then say which is taller.")
     val agents = chat.messages.last().steps.filter { it.kind == Kind.AGENT }
     assertEquals(2, agents.size); assertTrue(agents.all { it.state == State.DONE && it.stats!!.tokens > 3 }); assertTrue(asked.all { it.agent.isNotEmpty() })
