@@ -1,5 +1,6 @@
 package ai.neurint.agent.engine
 
+import ai.neurint.agent.data.harmless
 import ai.neurint.agent.tools.Call
 import ai.neurint.agent.tools.Tool
 import kotlinx.serialization.json.*
@@ -9,7 +10,7 @@ internal object Gemma {
   private const val MARK = "<|\"|>"
 
   /** Text from outside must not contain the marks that give a message its structure. */
-  private fun text(s: String) = MARK + s.replace("<|", "< |").replace("|>", "| >") + MARK
+  private fun text(s: String) = MARK + harmless(s) + MARK
 
   fun declare(tool: Tool): String {
     val params = tool.params.sortedBy { it.name }

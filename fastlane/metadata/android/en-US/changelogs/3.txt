@@ -1,0 +1,4 @@
+- Attach files to a message, or share them to the app: text, code, PDF, Word, PowerPoint, OpenDocument and e-books
+- Download speed and time left for models
+- More reliable timers, alarms, messages and calendar events
+- New models: Gemma 4 E4B, and tuned versions of MiniCPM5 2B and 1B (the 1B is for chat only)

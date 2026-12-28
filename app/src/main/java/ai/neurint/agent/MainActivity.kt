@@ -1,13 +1,19 @@
 package ai.neurint.agent
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import ai.neurint.agent.data.Reader
 import ai.neurint.agent.ui.Main
+
+fun add(session: Session, context: Context, uri: Uri) { val name = Reader.name(context, uri); session.attach(name) { Reader.read(context, uri, name) } }
 
 class MainActivity : ComponentActivity() {
   private val session get() = (application as App).session
@@ -17,7 +23,19 @@ class MainActivity : ComponentActivity() {
     super.onCreate(state)
     enableEdgeToEdge()
     if (!started) { started = true; session.start(state?.getString(CHAT)) } // the chat that was open when Android closed the app
+    if (state == null) take(intent)
     setContent { Main(session, onFirstSend = ::notifications) }
+  }
+
+  override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); take(intent) }
+
+  /** Files or text shared from another app. */
+  private fun take(intent: Intent) {
+    val many = intent.action == Intent.ACTION_SEND_MULTIPLE
+    if (!many && intent.action != Intent.ACTION_SEND) return
+    val files = if (many) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty() else listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java))
+    session.share(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty())
+    files.take(20).forEach { add(session, applicationContext, it) }
   }
 
   // Asked when it first makes sense: the reply goes on in the background and shows there.

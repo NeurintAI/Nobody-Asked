@@ -146,7 +146,7 @@ fun WorkCard(work: Part.Work, live: Boolean, modifier: Modifier = Modifier) {
 
 /** What a search, page or agent returned. */
 @Composable
-private fun FoundDialog(title: String, text: String, onDismiss: () -> Unit) = AlertDialog(
+fun FoundDialog(title: String, text: String, onDismiss: () -> Unit) = AlertDialog(
   onDismissRequest = onDismiss,
   title = { Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis) },
   text = { SelectionContainer { Text(text, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) } },

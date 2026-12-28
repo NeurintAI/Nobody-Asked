@@ -6,6 +6,7 @@ import ai.neurint.agent.data.Chat
 import ai.neurint.agent.data.ChatFiles
 import ai.neurint.agent.data.Kind
 import ai.neurint.agent.data.Message
+import ai.neurint.agent.data.Models
 import ai.neurint.agent.data.SavesMemory
 import ai.neurint.agent.data.Seen
 import ai.neurint.agent.data.Settings
@@ -108,9 +109,9 @@ class Engine(
         settle(model, chat, settings)
         readAhead(model) { p -> if (p != null) live.now("Reading the chat", p) }
         try {
-          val asked = newDate?.let { "($it)\n\n${question.text}" } ?: question.text
+          val asked = newDate?.let { "($it)\n\n${question.forModel}" } ?: question.forModel
           newDate = null
-          converse(model, asked, live, meter, settings, Place(chat.id, chat.messages))
+          converse(model, asked, live, meter, settings, Place(chat.id, chat.messages + question), said = question.text)
         } catch (e: CancellationException) {
           throw e
         } catch (e: Throwable) {
@@ -187,7 +188,7 @@ class Engine(
   private suspend fun settle(model: SmolLM, chat: Chat, settings: Settings) {
     val format = format
     val ids = chat.messages.map { it.id }
-    val tools = if (format == null) emptyList() else offered(settings, toolbox(settings, chat.id))
+    val tools = if (format == null || Models.chatOnly(loaded!!.file.length())) emptyList() else offered(settings, toolbox(settings, chat.id))
     val base = Prompts.system(settings, tools)
     val wanted = if (tools.isEmpty()) base else format!!.systemPrompt(base, tools)
     if (chatId == chat.id && known == ids && Prompts.undated(system) == Prompts.undated(wanted)) {
@@ -213,7 +214,7 @@ class Engine(
     }
     if (ids.isNotEmpty() && !reopen(model, chat, ids)) {
       val room = settings.context - model.countTokens(wanted) - minOf(2048, settings.context / 4)
-      Prompts.recall(chat.messages, room, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.text) else model.addAssistantMessage(it.text) }
+      Prompts.recall(chat.messages, room, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.forModel) else model.addAssistantMessage(it.text) }
     }
     known = ids
     chatId = chat.id
@@ -257,7 +258,7 @@ class Engine(
   private class Place(val chat: String, messages: List<Message>) {
     private val steps = messages.flatMap { it.steps }.let { s -> s + s.flatMap { it.steps } }
     @Volatile var web = steps.any { (it.kind == Kind.SEARCH || it.kind == Kind.PAGE) && it.state == StepState.DONE }
-    @Volatile var personal = steps.any { it.personal }
+    @Volatile var personal = steps.any { it.personal } || messages.any { it.files.isNotEmpty() }
   }
 
   /** An agent at work; [others] counts all that are, as they share the free memory. */
@@ -267,13 +268,15 @@ class Engine(
   private suspend fun converse(
     model: SmolLM, query: String, live: LiveReply, meter: SpeedMeter, settings: Settings, place: Place,
     allowance: Allowance? = settings.searches?.let { Allowance(it) }, helper: Helper? = null, sources: Sources = Sources(),
+    /** The request without added files. */
+    said: String = query,
   ): String {
     val format = format
     sources.given(query)
     var helped = false
     var agentsUsed = 0
     var message = query
-    val budget = Budget(query, if (helper == null) settings.searches else helper.searches, allowance)
+    val budget = Budget(said, if (helper == null) settings.searches else helper.searches, allowance)
     fun forbid(text: String) = if (helper == null) model.forbid(text) else helper.chat.forbid(text)
     fun room() = if (helper == null) model.room() else (model.room() - 1500) / maxOf(1, helper.others.get()) // leaves some for the main answer
     fun now(text: String, progress: Float? = null) = if (helper == null) live.now(text, progress) else live.change(helper.step) { it.copy(now = text, progress = progress) }
@@ -288,7 +291,7 @@ class Engine(
       val what = if (round > 1) "Reading what it found" else if (helper != null) "Reading the task" else "Reading your message"
       now(what)
       if (helper == null) live.newText()
-      var said = ""
+      var told = ""
       var pieces = 0
       fun text() = ToolFormat.clean(format?.visible(reply) ?: reply).let { if (helped) sources.unlink(it) else it }
       val onRead = { p: Float -> now(what, p) }
@@ -304,7 +307,7 @@ class Engine(
             reply.lastIndexOf("<think>") > reply.lastIndexOf("</think>") || reply.lastIndexOf("<|channel>") > reply.lastIndexOf("<channel|>") -> "Thinking"
             else -> "Writing"
           }
-          if (doing != said) { said = doing; now(doing) }
+          if (doing != told) { told = doing; now(doing) }
           ToolFormat.stops.mapNotNull { s -> reply.indexOf(s).takeIf { it >= 0 } }.minOrNull()?.let { reply = reply.substring(0, it); stopped = true }
           if (helper == null) live.text(text())
         }
@@ -333,7 +336,7 @@ class Engine(
       }
       if (jobs.isNotEmpty()) {
         helped = true
-        val work = jobs.map { i -> if (split) AgentTool.fromSearch(calls[i]["query"], query) to calls[i]["query"] else calls[i]["task"].let { it to it } }
+        val work = jobs.map { i -> if (split) AgentTool.fromSearch(calls[i]["query"], said) to calls[i]["query"] else calls[i]["task"].let { it to it } }
         val steps = work.map { (_, label) -> live.add(Step(0, Kind.AGENT, label, StepState.WAITING)) }
         val fit = (model.room() / ROOM_FOR_AGENT).coerceAtLeast(1)
         val atOnce = Semaphore(minOf(settings.atOnce ?: SmolLM.MAX_AGENTS, fit, SmolLM.MAX_AGENTS))

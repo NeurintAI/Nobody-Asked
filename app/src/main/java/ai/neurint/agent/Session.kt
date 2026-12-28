@@ -2,6 +2,9 @@ package ai.neurint.agent
 
 import androidx.compose.runtime.Immutable
 import ai.neurint.agent.data.Action
+import ai.neurint.agent.data.Attachment
+import ai.neurint.agent.data.Part
+import ai.neurint.agent.data.Passages
 import ai.neurint.agent.data.Chat
 import ai.neurint.agent.data.ChatFiles
 import ai.neurint.agent.data.ChatInfo
@@ -14,6 +17,8 @@ import ai.neurint.agent.data.SettingsStore
 import ai.neurint.agent.engine.Engine
 import ai.neurint.agent.engine.LiveReply
 import ai.neurint.agent.tools.Answer
+import ai.neurint.agent.tools.FileTools
+import ai.neurint.agent.tools.Workspace
 import ai.neurint.agent.tools.Gate
 import ai.neurint.agent.tools.Request
 import ai.neurint.agent.tools.Tool
@@ -71,6 +76,13 @@ class Session(
   private val list = MutableStateFlow<List<ChatInfo>>(emptyList())
   val chats: StateFlow<List<ChatInfo>> = list
 
+  private val adding = MutableStateFlow<List<Attachment>>(emptyList())
+  /** Files for the next message. */
+  val attachments: StateFlow<List<Attachment>> = adding
+  private val shared = MutableStateFlow("")
+  /** Text from another app, for the message box. */
+  val draft: StateFlow<String> = shared
+
   private var prepare: Job? = null
   private var reply: Job? = null
   private var opening: Job? = null
@@ -126,18 +138,50 @@ class Session(
     }
   }
 
+  /** [read] gets the text out of the file. */
+  fun attach(name: String, read: () -> String) {
+    val a = Attachment(name)
+    adding.update { it + a }
+    scope.launch {
+      val done = withContext(Dispatchers.IO) { runCatching(read) }.fold({ a.copy(text = it) }, { a.copy(problem = (it as? IllegalStateException ?: it as? IllegalArgumentException)?.message ?: "This file cannot be read") })
+      adding.update { l -> l.map { if (it.id == a.id) done else it } }
+    }
+  }
+  fun detach(id: String) = adding.update { l -> l.filter { it.id != id } }
+
+  /** Something from another app gets a chat of its own. */
+  fun share(text: String) { newChat(); adding.value = emptyList(); shared.value = text }
+  fun draftTaken() { shared.value = "" }
+
   fun send(text: String): Boolean {
     val file = model()
     val before = screen.value.chat
-    if (text.isBlank() || writing.value != null || screen.value.loading || file == null) return false
-    val question = Message.user(text.trim())
-    val chat = before.copy(title = before.title.ifEmpty { title(text) }, updated = System.currentTimeMillis(), messages = before.messages + question)
+    val added = adding.value
+    if (text.isBlank() && added.none { it.text != null } || added.any { it.loading } || writing.value != null || screen.value.loading || file == null) return false
+    val whole = added.filter { it.text != null }
+    adding.value = emptyList()
+    var question = Message.user(text.trim(), whole.map { Part.File(it.name, "", it.text!!.length) })
+    var chat = before.copy(title = before.title.ifEmpty { title(text.ifBlank { whole.first().name }) }, updated = System.currentTimeMillis(), messages = before.messages + question)
     val now = Ongoing(chat, LiveReply())
     writing.value = now
     screen.value = Shown(chat, now.live)
     onReply(true)
     val ready = prepare
     reply = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+      val earlier = before.messages.flatMap { it.files }
+      if (whole.isNotEmpty() || earlier.any { it.note.isNotEmpty() }) {
+        val needed = withContext(NonCancellable + Dispatchers.Default) { // not lost if it is stopped now
+          val workspace = Workspace(files.workspace(chat.id))
+          val new = fit(whole.map { it.name to it.text!! }, settings.current.value.context, earlier.map { it.name }, text)
+          new.forEachIndexed { i, f -> if (f.note.isNotEmpty()) workspace.write(listOf(f.name), whole[i].text!!) }
+          val old = if (new.isNotEmpty()) emptyList() else earlier.filter { it.note.isNotEmpty() }.map { it.name }.distinct()
+          new + old.mapNotNull { n -> runCatching { workspace.open(listOf(n))?.use { it.readBytes().decodeToString() } }.getOrNull()?.let { passages(n, it, text, 5000 / old.size, false) } }
+        }
+        question = question.copy(parts = needed + question.parts.filter { it !is Part.File })
+        chat = chat.copy(messages = before.messages + question)
+        writing.value = Ongoing(chat, now.live)
+        screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
+      }
       val saver = launch { while (true) { save(chat.copy(messages = chat.messages + now.live.message.value)); delay(20_000) } } // in case Android closes the app
       var done: Message? = null
       try {
@@ -219,6 +263,27 @@ class Session(
   }
 
   companion object {
+    /** Long files go into the chat's workspace. The message gets the beginning and what matches the question; the model can read on. */
+    fun fit(files: List<Pair<String, String>>, context: Int, taken: List<String>, question: String): List<Part.File> {
+      var room = context * 3 * 2 / 5 // characters: 40% of the memory
+      val names = taken.toMutableSet()
+      return files.mapIndexed { i, (given, text) ->
+        val clean = given.replace(Regex("[/\\\\\\p{Cntrl}]"), "_").trim('.', ' ').ifEmpty { "file" }
+        val name = generateSequence(1) { it + 1 }.map { if (it == 1) clean else "$it $clean" }.first { names.add(it) }
+        val share = room / (files.size - i)
+        val part = if (text.length <= share) Part.File(name, text, text.length) else passages(name, text, question, minOf(share, MOST), true)!!
+        room -= part.text.length
+        part
+      }
+    }
+
+    /** What a later question needs from a long file of the chat. */
+    fun passages(name: String, text: String, question: String, max: Int, start: Boolean): Part.File? {
+      val found = Passages.find(text, question, max, start).ifEmpty { return null }
+      return Part.File(name, found, text.length, "Above ${if (start) "are the beginning and " else "are "}the passages of this long file that match the question. Answer from them. Only if the answer is not in them, call search_files with the path ${FileTools.WORKSPACE} and other words; the whole file is ${FileTools.WORKSPACE}/$name.")
+    }
+    private const val MOST = 10_000
+
     fun title(text: String) = text.trim().lineSequence().first().let { if (it.length <= 60) it else it.take(60).substringBeforeLast(' ') + "…" }
   }
 }

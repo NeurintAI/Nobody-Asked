@@ -217,7 +217,7 @@ fun ModelsList(
     for (m in installed) {
       var sure by remember { mutableStateOf(false) }
       Card({ onUse(m.file) }) {
-        Column(Modifier.weight(1f)) { Text(m.name, style = MaterialTheme.typography.bodyLarge); Quiet(size(m.bytes) + if (m.file == chosen) " · in use" else " · tap to use") }
+        Column(Modifier.weight(1f)) { Text(m.name, style = MaterialTheme.typography.bodyLarge); Quiet(size(m.bytes) + (if (Models.chatOnly(m.bytes)) " · chat only" else "") + if (m.file == chosen) " · in use" else " · tap to use") }
         if (m.file == chosen) Icon(Icons.Rounded.Check, "In use", tint = Done)
         IconButton({ sure = true }) { Icon(Icons.Rounded.Delete, "Delete", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
       }
@@ -229,6 +229,7 @@ fun ModelsList(
         if (a.problem != null) Text(a.problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         else {
           Quiet(listOfNotNull(a.note.ifEmpty { "Downloading" }, if (a.total > 0) "${size(a.done)} of ${size(a.total)}" else size(a.done)).joinToString(" · "))
+          if (a.speed > 0) Quiet(listOfNotNull("${size(a.speed)}/s", a.secondsLeft?.let(::left)).joinToString(" · "))
           if (a.total > 0) Bar(a.done.toFloat() / a.total)
         }
       }

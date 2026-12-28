@@ -15,6 +15,11 @@
     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize"
       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale">
       <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+      <intent-filter android:label="Nobody Asked">
+        <action android:name="android.intent.action.SEND" /><action android:name="android.intent.action.SEND_MULTIPLE" /><category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="text/*" /><data android:mimeType="application/pdf" /><data android:mimeType="application/json" /><data android:mimeType="application/xml" /><data android:mimeType="application/epub+zip" />
+        <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" /><data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" /><data android:mimeType="application/vnd.oasis.opendocument.text" />
+      </intent-filter>
     </activity>
     <service android:name=".ReplyService" android:exported="false" android:foregroundServiceType="dataSync" />
   </application>

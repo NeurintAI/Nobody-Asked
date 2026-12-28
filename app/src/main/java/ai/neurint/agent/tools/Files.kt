@@ -157,6 +157,6 @@ class FileTools(private val roots: () -> Map<String, Root>) {
     const val WORKSPACE = "workspace"
     private const val MAX_ENTRIES = 100
     private const val MAX_SEARCHED = 500
-    private const val PART = 4000 // characters, about 1,000 tokens
+    private const val PART = ai.neurint.agent.data.Passages.PART
   }
 }

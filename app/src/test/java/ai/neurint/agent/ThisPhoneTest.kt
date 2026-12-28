@@ -22,6 +22,17 @@ class ThisPhoneTest {
     assertTrue(Models.offers.all { old.fit(it) is Fit.No }); assertFalse(phone("", emptySet(), 16.0).runsEngine)
   }
 
+  @Test fun tellsWhichOnlyChat() { for (o in Models.offers) assertEquals(o.name, Models.chatOnly(o.bytes), "Chat only" in o.about) }
+
+  @Test fun measuresDownloads() {
+    val p = Pace()
+    assertEquals(0, p.at(0, 0)); assertEquals(0, p.at(1000, 5_000_000)); assertEquals(5_000_000, p.at(2000, 10_000_000))
+    for (i in 3..30L) p.at(i * 1000, 10_000_000 + (i - 2) * 1_000_000); assertEquals(1_000_000, p.at(31_000, 39_000_000))
+    assertEquals(0, p.at(32_000, 0)) // started again
+    assertEquals(961_318_368L / 14_300_000, Arriving("m", 600_000_000, 1_561_318_368, speed = 14_300_000).secondsLeft)
+    assertEquals("less than a minute left", left(59)); assertEquals("9 min left", left(551)); assertEquals("2 h left", left(7000))
+  }
+
   @Test fun countsOnlyWhatEveryCoreCanDo() {
     assertEquals(setOf("fp", "asimddp"), ThisPhone.features("processor\t: 0\nFeatures\t: fp asimddp i8mm\n\nprocessor\t: 1\nFeatures\t: fp asimddp\n"))
     assertEquals(emptySet<String>(), ThisPhone.features("nothing here"))

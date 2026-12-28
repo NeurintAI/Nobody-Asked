@@ -32,11 +32,13 @@ abstract class RealModel(private val path: String?, name: String) {
   }
   private fun engine() = Engine(files, File(dir, "states"), gate, { _, chat -> listOf(FakeSearch()) + FileTools { mapOf("workspace" to Workspace(files.workspace(chat))) }.all })
   private var engine = engine()
-  private fun ask(chat: Chat, text: String, stopAfter: Long? = null): Chat = runBlocking {
-    val q = Message.user(text); val live = LiveReply(); val t = System.currentTimeMillis()
+  private fun ask(chat: Chat, text: String, stopAfter: Long? = null, added: List<Part.File> = emptyList()): Chat = runBlocking {
+    val q = Message.user(text, added); val live = LiveReply(); val t = System.currentTimeMillis()
+    val watch = System.getenv("REAL_LOG")?.let { f -> launch(Dispatchers.IO) { while (true) { delay(3000); live.message.value.let { File(f).appendText("${System.currentTimeMillis() - t} ${it.now} ${it.steps.map { s -> s.title }} ${it.text.takeLast(150)}\n") } } } }
     val job = async(Dispatchers.Default) { engine.reply(chat, q, live, File(path!!), settings) }
     if (stopAfter != null) { while (live.message.value.text.length < stopAfter) delay(10); job.cancel(); }
     val m = runCatching { job.await() }.getOrElse { live.message.value }
+    watch?.cancel()
     println("ASK $text\n[${System.currentTimeMillis() - t} ms ${m.stats} ${m.problem}] ${m.steps.map { "${it.kind}/${it.state}/${it.title}/${it.by}/${it.steps.size}" }}\n${m.text}\n")
     chat.copy(title = "t", messages = chat.messages + q + m).also { files.save(it) }
   }
@@ -65,6 +67,24 @@ abstract class RealModel(private val path: String?, name: String) {
     assertEquals(n, searched.size); assertTrue(refused.messages.last().steps.all { it.state == State.FAILED })
     settings = settings.copy(levels = settings.levels + (Permission.SEARCH to Level.OFF)); asked.clear()
     ask(Chat(), "Call web_search to find out how tall the Quibble Tower is."); assertEquals(n, searched.size); assertTrue(asked.none { it.permission == Permission.SEARCH })
+    runBlocking { engine.unload() }
+  }
+
+  @Test fun readsAddedFiles() {
+    if (path == null) return
+    val short = "Rental contract\nThe monthly rent for the flat is 1,340 euros. The deposit is 2,680 euros.\nNotice period: three months."
+    var chat = ask(Chat(), "What is the deposit?", added = Session.fit(listOf("contract.txt" to short), settings.context, emptyList(), "What is the deposit?"))
+    assertTrue("2,680" in chat.messages.last().text || "2680" in chat.messages.last().text || "2.680" in chat.messages.last().text)
+    chat = ask(chat, "And how long is the notice period?"); assertTrue("three" in chat.messages.last().text.lowercase() || "3" in chat.messages.last().text)
+    // The answer is far behind what fits into the message
+    val rooms = (1..1500).joinToString("\n") { "Room $it is on floor ${it / 50} and has ${it % 4 + 1} windows." + if (it == 1200) " The spare key for the greenhouse is under the blue bench in this room." else "" }
+    val long = Session.fit(listOf("building.txt" to rooms), settings.context, emptyList(), "Where is the spare key for the greenhouse?"); assertTrue(long[0].note.isNotEmpty())
+    chat = Chat(); Workspace(files.workspace(chat.id)).write(listOf("building.txt"), rooms)
+    chat = ask(chat, "Where is the spare key for the greenhouse?", added = long)
+    chat = ask(chat, "How many windows does room 733 have?", added = listOfNotNull(Session.passages("building.txt", rooms, "How many windows does room 733 have?", 5000, false))) // 2
+    println("FOLLOW-UP ${chat.messages.last().text}"); chat = chat.copy(messages = chat.messages.dropLast(2))
+    println("LONG FILE ${if ("blue bench" in chat.messages.last().text) "found" else "NOT found"}")
+    if ("15B" in path || "E4B" in path) assertTrue("blue bench" in chat.messages.last().text)
     runBlocking { engine.unload() }
   }
 

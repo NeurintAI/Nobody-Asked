@@ -13,8 +13,8 @@ android {
     applicationId = "ai.neurint.agent"
     minSdk = 35
     targetSdk = 36
-    versionCode = 2
-    versionName = "0.2"
+    versionCode = 3
+    versionName = "0.3"
     ndk { abiFilters += "arm64-v8a" }
   }
   buildTypes {
@@ -56,3 +56,6 @@ dependencies {
   testImplementation(libs.androidx.ui.test.junit4)
   debugImplementation(libs.androidx.ui.test.manifest)
 }
+
+// Tests with real models run again when another model is chosen.
+tasks.withType<Test>().configureEach { for (name in listOf("REAL_MODEL", "REAL_MODEL2", "BENCH_MODEL", "BENCH_ONLY")) inputs.property(name, providers.environmentVariable(name).orElse("")) }

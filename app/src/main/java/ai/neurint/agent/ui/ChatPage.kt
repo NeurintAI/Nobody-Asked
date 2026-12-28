@@ -1,6 +1,8 @@
 package ai.neurint.agent.ui
 
 import android.content.ClipData
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +33,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -61,6 +68,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -68,6 +76,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.neurint.agent.Session
+import ai.neurint.agent.add
+import ai.neurint.agent.data.Attachment
 import ai.neurint.agent.data.Message
 import ai.neurint.agent.data.ModelFile
 import ai.neurint.agent.data.Part
@@ -99,7 +109,11 @@ fun ChatPage(session: Session, onMenu: () -> Unit, onModels: () -> Unit, onFirst
     }
     ongoing?.let { o -> if (o.chat.id != shown.chat.id) Elsewhere(o.live, o.chat.title) { session.open(o.chat.id) } }
     questions.firstOrNull()?.let { q -> key(q) { Ask(q.request, questions.size, if (q.chat != shown.chat.id) ongoing?.chat?.title else null) { q.answer.complete(it) } } }
-    Input(writing = ongoing != null, here = shown.live != null, ready = installed?.isNotEmpty() == true, onSend = { text -> session.send(text).also { if (it) onFirstSend() } }, onStop = session::stop)
+    val attachments by session.attachments.collectAsState()
+    val draft by session.draft.collectAsState()
+    val context = LocalContext.current.applicationContext
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { all -> all.take(20).forEach { add(session, context, it) } }
+    Input(attachments, session::detach, { pick.launch(arrayOf("*/*")) }, draft, session::draftTaken, writing = ongoing != null, here = shown.live != null, ready = installed?.isNotEmpty() == true, onSend = { text -> session.send(text).also { if (it) onFirstSend() } }, onStop = session::stop)
   }
 }
 
@@ -172,17 +186,44 @@ fun Messages(messages: List<Message>, live: LiveReply?) {
 /** Each paragraph group and card is an item of its own: while text comes in, only the last one changes. */
 private fun LazyListScope.message(m: Message, seenLive: Boolean) {
   if (m.fromUser) {
-    item(m.id, "question") { Bubble(m.text) }
+    if (m.files.isNotEmpty()) item("${m.id}/files", "files") { Files(m.files) }
+    if (m.text.isNotBlank()) item(m.id, "question") { Bubble(m.text) }
     return
   }
   m.parts.forEachIndexed { i, part ->
     val last = m.writing && i == m.parts.lastIndex
     when (part) {
+      is Part.File -> {} // only in questions
       is Part.Text -> if (part.text.isNotBlank()) item("${m.id}/$i/t", "text") { ReplyText(part.text, last, seenLive, Modifier.fillMaxWidth().padding(vertical = 6.dp)) }
       is Part.Work -> item("${m.id}/$i/w", "work") { WorkCard(part, m.writing && m.parts.drop(i + 1).all { it is Part.Text && it.text.isBlank() }, Modifier.padding(vertical = 6.dp)) }
     }
   }
   item("${m.id}/end", "end") { Footer(m) }
+}
+
+@Composable
+private fun Files(files: List<Part.File>) = Column(Modifier.fillMaxWidth().padding(start = 48.dp, top = 12.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
+  for (f in files) {
+    var show by remember { mutableStateOf(false) }
+    if (show) FoundDialog(f.name, f.text.take(20_000) + if (f.text.length > 20_000 || f.note.isNotEmpty()) "\n…" else "") { show = false }
+    Chip(f.name, if (f.note.isEmpty()) length(f.length) else "${length(f.length)} · matching passages", onClick = { show = true })
+  }
+}
+
+private fun length(chars: Int) = if (chars < 1000) "$chars characters" else "${chars / 1000}k characters"
+
+/** A file, before or after it is sent. */
+@Composable
+private fun Chip(name: String, about: String, bad: Boolean = false, loading: Boolean = false, onClick: (() -> Unit)? = null, onRemove: (() -> Unit)? = null) = Row(
+  Modifier.widthIn(max = 260.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest).clickable(enabled = onClick != null, onClickLabel = "Show the text") { onClick?.invoke() }.padding(start = 10.dp, end = if (onRemove == null) 12.dp else 0.dp),
+  Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+) {
+  if (loading) Spinner() else Icon(Icons.Rounded.Description, null, Modifier.size(18.dp), tint = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+  Column(Modifier.weight(1f, fill = false).padding(vertical = 7.dp)) {
+    Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+    Text(about, style = MaterialTheme.typography.bodySmall, color = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+  }
+  if (onRemove != null) IconButton(onRemove, Modifier.size(40.dp)) { Icon(Icons.Rounded.Close, "Remove $name", Modifier.size(16.dp)) }
 }
 
 @Composable
@@ -234,10 +275,17 @@ fun Elsewhere(live: LiveReply, title: String, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun Input(writing: Boolean, here: Boolean, ready: Boolean, onSend: (String) -> Boolean, onStop: () -> Unit) {
+fun Input(
+  attachments: List<Attachment>, onRemove: (String) -> Unit, onAttach: () -> Unit, draft: String, onDraftTaken: () -> Unit, writing: Boolean, here: Boolean, ready: Boolean, onSend: (String) -> Boolean, onStop: () -> Unit,
+) {
   var text by rememberSaveable { mutableStateOf("") }
+  LaunchedEffect(draft) { if (draft.isNotEmpty()) { text = draft; onDraftTaken() } }
   val focus = LocalFocusManager.current
-  Row(Modifier.fillMaxWidth().padding(12.dp, 6.dp, 12.dp, 10.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(26.dp)).padding(start = 18.dp, end = 6.dp), verticalAlignment = Alignment.Bottom) {
+  if (attachments.isNotEmpty()) LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    items(attachments, { it.id }) { a -> Chip(a.name, a.problem ?: a.text?.let { length(it.length) } ?: "Reading…", a.problem != null, a.loading, onRemove = { onRemove(a.id) }) }
+  }
+  Row(Modifier.fillMaxWidth().padding(12.dp, 6.dp, 12.dp, 10.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(26.dp)).padding(start = 4.dp, end = 6.dp), verticalAlignment = Alignment.Bottom) {
+    IconButton(onAttach, Modifier.padding(vertical = 3.dp)) { Icon(Icons.Rounded.AttachFile, "Add files", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
     Box(Modifier.weight(1f).padding(vertical = 15.dp)) {
       if (text.isEmpty()) Text(if (writing && !here) "Another chat is still working" else "Message", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
       BasicTextField(
@@ -245,7 +293,7 @@ private fun Input(writing: Boolean, here: Boolean, ready: Boolean, onSend: (Stri
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface), cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(capitalization = KeyboardCapitalization.Sentences))
     }
-    val canSend = ready && !writing && text.isNotBlank()
+    val canSend = ready && !writing && attachments.none { it.loading } && (text.isNotBlank() || attachments.any { it.text != null })
     Box(
       Modifier.padding(vertical = 6.dp).size(42.dp).clip(CircleShape).background(if (canSend || here) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
         .clickable(enabled = canSend || here) { if (here) onStop() else if (onSend(text)) { text = ""; focus.clearFocus() } },

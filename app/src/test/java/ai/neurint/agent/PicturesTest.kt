@@ -44,6 +44,8 @@ class PicturesTest {
 
   private val scenes: List<Pair<String, @Composable () -> Unit>> = listOf(
     "chat" to { Column { ModelButton(ModelState.Ready("m"), null, "MiniCPM5-15B-A2.5B.gguf", emptyList(), {}, {}); Box(Modifier.weight(1f)) { Messages(chat, null) } } },
+    "files" to { Column { Box(Modifier.weight(1f)) { Messages(listOf(Message.user("Which of these rooms is cheaper?", listOf(Part.File("Hotel offer.pdf", "x", 5200), Part.File("Travel guide to Lisbon and the coast.epub", "x", 412_000, "n"))), chat[1]), null) }
+      Input(listOf(Attachment("Notes.docx", "x".repeat(2300)), Attachment("Big report.pdf"), Attachment("photo.zip", problem = "This kind of file cannot be read")), {}, {}, "", {}, false, false, true, { true }, {}) } },
     "agents" to { Messages(chat.take(1), remember { live(Part.Text("I'll have three agents look these up."), agents, doing = "3 agents are working") }) },
     "ask-search" to { Column(Modifier.padding(top = 40.dp)) {
       Ask(Request(Permission.SEARCH, "weather Lisbon tomorrow", "", "", Sends("Exa; if it fails also Bing and Wikipedia", "weather Lisbon tomorrow"), null, listOf("Always" to Rule(Permission.SEARCH, level = Level.ALLOW))), 1, null) {}
@@ -52,7 +54,7 @@ class PicturesTest {
     "permissions" to { PermissionsPage(Settings(levels = mapOf(Permission.SEARCH to Level.ALLOW, Permission.PAGE to Level.OFF), folders = listOf(Folder("Documents", "u")), rules = listOf(Rule(Permission.READ, "Documents/Trips", Level.ALLOW))), {}, {}) },
     "settings" to { SettingsPage(Settings(), {}, {}) },
     "activity" to { ActivityList(listOf(Action(permission = Permission.SEARCH, what = "weather Lisbon tomorrow", sent = "Exa; if it fails also Bing and Wikipedia", by = "You allowed it", outcome = "Done", chat = "c"), Action(permission = Permission.WRITE, what = "Write Documents/a.txt", by = "You refused", outcome = "Not done", chat = "c")), mapOf("c" to "Weather"), {}, {}) },
-    "models" to { ModelsList(listOf(ModelFile("MiniCPM5-15B-A2.5B.gguf", 8_550_000_000)), listOf(Arriving("MiniCPM5-2B-Q4_K_M.gguf", 600_000_000, 1_561_318_368)), "MiniCPM5-15B-A2.5B.gguf", 91_000_000_000, ThisPhone("Other", setOf("i8mm", "asimddp", "asimdhp"), 16_000_000_000), {}, {}, {}, { true }, {}, {}, {}) },
+    "models" to { ModelsList(listOf(ModelFile("MiniCPM5-15B-A2.5B.gguf", 8_550_000_000)), listOf(Arriving("MiniCPM5-2B-imatrix-Q4_K_M.gguf", 600_000_000, 1_561_325_344, speed = 14_300_000)), "MiniCPM5-15B-A2.5B.gguf", 91_000_000_000, ThisPhone("Other", setOf("i8mm", "asimddp", "asimdhp"), 16_000_000_000), {}, {}, {}, { true }, {}, {}, {}) },
     "models-other" to { ModelsList(emptyList(), emptyList(), null, 91_000_000_000, ThisPhone("SM8750", setOf("i8mm", "asimddp", "asimdhp"), 11_600_000_000), {}, {}, {}, { true }, {}, {}, {}) },
     "export" to { Column(Modifier.padding(24.dp)) { ExportChoices(Export.SEEN, false, {}, {}) } },
   )

@@ -4,6 +4,7 @@ A private AI agent for Android. The model runs on your device, and nothing happe
 
 - **Local:** no account, and your chats are not sent to a server.
 - **Agentic:** searches the web, works with files, sets timers and alarms, drafts messages and calendar events, and runs several agents at once.
+- **Reads your files:** attach text, code, PDF, Word, PowerPoint, OpenDocument and e-book files, or share them from other apps.
 - **Controlled:** every action is off, asks first, or follows a rule you set.
 - **Transparent:** you see what leaves the device and where it goes, and every action is logged.
 - **Open:** use any compatible GGUF model, and export your chats at any time.
@@ -17,7 +18,7 @@ Download the APK from [Releases](https://github.com/NeurintAI/Nobody-Asked/relea
 - Memory for the model you choose; the app checks this before a download
 
 ## Models
-Models can be downloaded in the app, added by link, or imported from a file. The app offers [MiniCPM5](https://huggingface.co/openbmb) by OpenBMB in several sizes, with [versions optimized by Neurint](https://huggingface.co/Neurint), and [Gemma 4](https://huggingface.co/google/gemma-4-E2B-it) E2B by Google.
+Models can be downloaded in the app, added by link, or imported from a file. The app offers [MiniCPM5](https://huggingface.co/openbmb) by OpenBMB in several sizes, with [versions optimized by Neurint](https://huggingface.co/Neurint), and [Gemma 4](https://huggingface.co/google/gemma-4-E4B-it) E2B and E4B by Google.
 
 ## Permissions
 Each kind of action can be set to Off, Ask or Allow. Rules make exceptions for a site, folder, file or app, for one chat or for all.

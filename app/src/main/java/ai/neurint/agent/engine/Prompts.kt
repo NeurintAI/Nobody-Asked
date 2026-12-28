@@ -64,13 +64,13 @@ object Prompts {
 
   /** The chat for a model that has not seen it. Only if it is larger than [room], measured by [size], the oldest messages are left out. */
   fun recall(messages: List<Message>, room: Int, size: (String) -> Int): List<Message> {
-    val all = messages.filter { it.text.isNotBlank() }
-    if (all.sumOf { size(it.text) + 8 } <= room) return all
+    val all = messages.filter { it.forModel.isNotBlank() }
+    if (all.sumOf { size(it.forModel) + 8 } <= room) return all
     var left = room
     val kept = all.asReversed().map { m ->
-      val n = size(m.text)
-      if (n <= room / 3) m else m.copy(parts = Message.user(shorten(m.text, (m.text.length.toLong() * (room / 3) / n).toInt())).parts)
-    }.takeWhile { left -= size(it.text) + 8; left >= 0 }.asReversed()
+      val n = size(m.forModel)
+      if (n <= room / 3) m else m.copy(parts = Message.user(shorten(m.forModel, (m.forModel.length.toLong() * (room / 3) / n).toInt())).parts)
+    }.takeWhile { left -= size(it.forModel) + 8; left >= 0 }.asReversed()
     return kept.dropWhile { !it.fromUser }
   }
 

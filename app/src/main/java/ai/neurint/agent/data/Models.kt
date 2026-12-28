@@ -20,7 +20,21 @@ import kotlinx.coroutines.launch
 @Immutable data class ModelFile(val file: String, val bytes: Long) { val name get() = file.removeSuffix(".gguf") }
 
 /** A model on its way: a download or a copy. */
-@Immutable data class Arriving(val file: String, val done: Long, val total: Long, val problem: String? = null, val note: String = "")
+@Immutable data class Arriving(val file: String, val done: Long, val total: Long, val problem: String? = null, val note: String = "", /** Bytes per second; 0 if not known yet. */ val speed: Long = 0) {
+  val secondsLeft get() = if (speed > 0 && total > done) (total - done) / speed else null
+}
+
+/** Average speed over the last ten seconds: downloads arrive in bursts. */
+class Pace {
+  private val seen = ArrayDeque<Pair<Long, Long>>()
+  fun at(ms: Long, bytes: Long): Long {
+    if (seen.isNotEmpty() && bytes < seen.last().second) seen.clear() // started again
+    seen += ms to bytes
+    while (seen.size > 2 && ms - seen[1].first >= 10_000) seen.removeFirst()
+    val (from, before) = seen.first()
+    return if (ms - from < 1500) 0 else (bytes - before) * 1000 / (ms - from)
+  }
+}
 
 @Immutable data class Offer(val name: String, val about: String, val url: String, val bytes: Long, /** Of the phone, as sold. */ val memory: Long, /** The chip it was made for, if any. */ val chip: String? = null) { val file get() = url.substringAfterLast('/') }
 
@@ -36,6 +50,8 @@ class Models(context: Context, private val scope: CoroutineScope) {
   val installed: StateFlow<List<ModelFile>?> = files
   private val coming = MutableStateFlow<Map<String, Arriving>>(emptyMap())
   val arriving: StateFlow<Map<String, Arriving>> = coming
+  private val paces = java.util.concurrent.ConcurrentHashMap<String, Pace>()
+  private fun speed(name: String, done: Long) = paces.getOrPut(name) { Pace() }.at(android.os.SystemClock.elapsedRealtime(), done)
   private var watch: Job? = null
   private val copies = mutableMapOf<String, Job>()
 
@@ -86,13 +102,13 @@ class Models(context: Context, private val scope: CoroutineScope) {
           forget(name); manager.remove(id)
           coming.update { it + (name to Arriving(name, done, total, if (reason == DownloadManager.ERROR_INSUFFICIENT_SPACE) "Not enough free space" else "The download failed ($reason)")) }
         }
-        DownloadManager.STATUS_PAUSED -> coming.update { it + (name to Arriving(name, done, total, note = if (number(DownloadManager.COLUMN_REASON).toInt() == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "Waiting for Wi-Fi" else "Waiting for the connection")) }
-        else -> coming.update { it + (name to Arriving(name, done, total)) }
+        DownloadManager.STATUS_PAUSED -> paces.remove(name).also { coming.update { it + (name to Arriving(name, done, total, note = if (number(DownloadManager.COLUMN_REASON).toInt() == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "Waiting for Wi-Fi" else "Waiting for the connection")) } }
+        else -> speed(name, done).let { s -> coming.update { it + (name to Arriving(name, done, total, speed = s)) } }
       }
     }
   }
 
-  private fun forget(name: String) = prefs.edit().remove(name).commit()
+  private fun forget(name: String) { paces.remove(name); prefs.edit().remove(name).commit() }
 
   private fun finish(name: String, part: File) {
     val problem = when {
@@ -129,7 +145,7 @@ class Models(context: Context, private val scope: CoroutineScope) {
                 output.write(buffer, 0, n)
                 done += n
                 ensureActive()
-                if (System.nanoTime() - shown > 300_000_000) { shown = System.nanoTime(); coming.update { it + (name to Arriving(name, done, total, note = "Copying")) } }
+                if (System.nanoTime() - shown > 300_000_000) { shown = System.nanoTime(); val s = speed(name, done); coming.update { it + (name to Arriving(name, done, total, note = "Copying", speed = s)) } }
               }
             }
           }
@@ -140,7 +156,7 @@ class Models(context: Context, private val scope: CoroutineScope) {
         throw e
       } catch (e: Exception) {
         coming.update { it + (name to Arriving(name, 0, total, e.message ?: "The copy failed")) }
-      } finally { synchronized(copies) { copies -= name } }
+      } finally { paces.remove(name); synchronized(copies) { copies -= name } }
     }
     job.start()
   }
@@ -158,6 +174,8 @@ class Models(context: Context, private val scope: CoroutineScope) {
 
   companion object {
     private const val FOLDER = "models"
+    /** Models this small use tools at random, so they get none (see ActionsBenchmark). */
+    fun chatOnly(bytes: Long) = bytes in 1 until 1_000_000_000L
     private const val PART = ".part"
     private const val SPARE = 1_000_000_000L
 
@@ -172,10 +190,14 @@ class Models(context: Context, private val scope: CoroutineScope) {
     val offers = listOf(
       Offer("MiniCPM5 15B, optimized", "Highest quality. Optimized by Neurint for the Tensor G6.", "https://huggingface.co/Neurint/MiniCPM5-15B-A2.5B-Tensor-G6-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Tensor-G6-Q4_K_M.gguf", 8_553_591_808, 16 * GB, "Tensor G6"),
       Offer("MiniCPM5 15B", "Highest quality. The original version by OpenBMB.", "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf", 9_115_883_936, 16 * GB),
+      Offer("Gemma 4 E4B", "Good quality at a medium size. By Google.", "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf", 4_590_807_392, 12 * GB),
       Offer("Gemma 4 E2B", "Fast, with solid quality. By Google.", "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf", 2_841_481_184, 8 * GB),
-      Offer("MiniCPM5 2B", "Small and fast, for simple questions.", "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf", 1_561_318_368, 6 * GB),
+      Offer("MiniCPM5 2B", "Small and fast, for simple tasks. Tuned by Neurint.", "https://huggingface.co/Neurint/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-imatrix-Q4_K_M.gguf", 1_561_325_344, 6 * GB),
+      Offer("MiniCPM5 1B", "The smallest, for older phones. Chat only: no searches or actions. Tuned by Neurint.", "https://huggingface.co/Neurint/MiniCPM5-1B-GGUF/resolve/main/MiniCPM5-1B-imatrix-Q4_K_M.gguf", 688_070_016, 4 * GB),
     )
   }
 }
 
 fun size(bytes: Long) = if (bytes >= 1_000_000_000) String.format(java.util.Locale.US, "%.1f GB", bytes / 1e9) else "${bytes / 1_000_000} MB"
+
+fun left(seconds: Long) = when { seconds < 60 -> "less than a minute left"; seconds < 5400 -> "${(seconds + 30) / 60} min left"; else -> "${(seconds + 1800) / 3600} h left" }

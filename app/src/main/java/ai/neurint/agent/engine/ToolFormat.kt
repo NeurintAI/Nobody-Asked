@@ -1,5 +1,6 @@
 package ai.neurint.agent.engine
 
+import ai.neurint.agent.data.harmless
 import ai.neurint.agent.tools.Call
 import ai.neurint.agent.tools.Tool
 import kotlinx.serialization.json.Json
@@ -50,7 +51,7 @@ enum class ToolFormat(val open: String, private val rules: String) {
   /** What the model gets back for [calls]. The [note] is for the model only. */
   fun results(calls: List<Call>, results: List<JsonObject>, note: String): String =
     if (this == GEMMA) results.mapIndexed { i, r -> Gemma.result(calls[i].name, if (i == results.lastIndex && note.isNotBlank()) JsonObject(r + ("note" to JsonPrimitive(note.trim()))) else r) }.joinToString("")
-    else results.joinToString("\n") { "<tool_response>\n$it\n</tool_response>" } + note
+    else results.joinToString("\n") { "<tool_response>\n${harmless(it.toString())}\n</tool_response>" } + note
 
   /** The part of a reply to show: nothing from a tool call, not even one that is just starting. */
   fun visible(reply: String): String {

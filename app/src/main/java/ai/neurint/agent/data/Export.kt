@@ -90,8 +90,8 @@ class Exporter(private val files: ChatFiles) {
   }
 
   companion object {
-    fun text(chat: Chat) = chat.title + "\n\n" + chat.messages.filter { it.text.isNotBlank() || it.problem != null }.joinToString("\n\n") { m ->
-      (if (m.fromUser) "You:\n" else "Assistant:\n") + listOfNotNull(m.text.ifBlank { null }, m.problem?.let { "[$it]" }).joinToString("\n")
+    fun text(chat: Chat) = chat.title + "\n\n" + chat.messages.filter { it.text.isNotBlank() || it.files.isNotEmpty() || it.problem != null }.joinToString("\n\n") { m ->
+      (if (m.fromUser) "You:\n" else "Assistant:\n") + (m.files.map { "[File: ${it.name}]" } + listOfNotNull(m.text.ifBlank { null }, m.problem?.let { "[$it]" })).joinToString("\n")
     } + "\n"
 
     private fun JsonObjectBuilder.head(chat: Chat) { put("chat", chat.title); put("exported", Instant.now().toString()) }
@@ -108,7 +108,7 @@ class Exporter(private val files: ChatFiles) {
       if (seen != null) put("model", seen.model.substringAfterLast('/').substringBefore('|'))
       putJsonArray("messages") {
         if (seen != null) messages(seen.bytes()).forEach { (role, text) -> addJsonObject { put("role", role); put("text", text) } }
-        else chat.messages.forEach { m -> addJsonObject { put("role", if (m.fromUser) "user" else "assistant"); put("text", m.text) } }
+        else chat.messages.forEach { m -> addJsonObject { put("role", if (m.fromUser) "user" else "assistant"); put("text", m.forModel) } }
       }
       val agents = chat.messages.flatMap { it.steps }.filter { it.kind == Kind.AGENT }
       if (agents.isNotEmpty()) putJsonArray("agents") {
