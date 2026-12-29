@@ -191,6 +191,10 @@ fun SettingsPage(s: Settings, change: ((Settings) -> Settings) -> Unit, onBack: 
   Choice("Style", null, listOf(0.3f to "Precise", 0.7f to "Balanced", 1f to "Creative"), s.temperature) { v -> change { it.copy(temperature = v) } }
   Choice("Detail of images", "For models that see images. More detail helps with small print and takes longer.", listOf(280 to "Normal", 560 to "High", 1120 to "Highest"), s.detail) { v -> change { it.copy(detail = v) } }
   Choice("Chat memory", "How much of a chat the model can keep in mind, in tokens. More uses more of the phone's memory.", listOf(8192 to "8K", 16384 to "16K", 32768 to "32K"), s.context) { v -> change { it.copy(context = v) } }
+  Row(Modifier.fillMaxWidth().clickable { change { it.copy(compact = !it.compact) } }, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+    Column(Modifier.weight(1f)) { Text("Compact long chats automatically", style = MaterialTheme.typography.bodyLarge); Quiet("When the chat memory is nearly full, the model replaces older messages in it with a summary. You still see them.", lines = 4) }
+    Switch(s.compact, null)
+  }
   Row(Modifier.fillMaxWidth().clickable { change { it.copy(keepModel = !it.keepModel) } }, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
     Column(Modifier.weight(1f)) { Text("Keep the model loaded", style = MaterialTheme.typography.bodyLarge); Quiet("The app is ready at once when you come back, but uses memory meanwhile.", lines = 3) }
     Switch(s.keepModel, null)

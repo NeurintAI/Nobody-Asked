@@ -5,6 +5,7 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
+import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -112,7 +113,8 @@ class Exporter(private val files: ChatFiles) {
       head(chat)
       if (seen != null) put("model", seen.model.substringAfterLast('/').substringBefore('|'))
       putJsonArray("messages") {
-        if (seen != null) messages(seen.bytes()).forEach { (role, text) -> addJsonObject { put("role", role); put("text", imageless(text)) } }
+        // Everything before a summary, then the summary and what followed.
+        if (seen != null) (seen.earlier.flatMap { messages(Base64.getDecoder().decode(it)) } + messages(seen.bytes())).forEach { (role, text) -> addJsonObject { put("role", role); put("text", imageless(text)) } }
         else chat.messages.forEach { m -> addJsonObject { put("role", if (m.fromUser) "user" else "assistant"); put("text", imageless(m.forModel(true))) } }
       }
       val agents = chat.messages.flatMap { it.steps }.filter { it.kind == Kind.AGENT }

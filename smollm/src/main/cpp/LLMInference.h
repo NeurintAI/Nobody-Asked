@@ -82,6 +82,7 @@ private:
     bool _isResults(const char *text) const;
     std::vector<llama_token> _kvTokens; // tokens already evaluated into the context memory
     std::string _formatChat(bool reply = true) const;
+    size_t _spare = 0;                  // tokens at the end that belong to the last chat and may go
     std::string _kvText;                // the same as text
     llama_token _forbidden = LLAMA_TOKEN_NULL;
     void _evaluated(const llama_token *tokens, int n);

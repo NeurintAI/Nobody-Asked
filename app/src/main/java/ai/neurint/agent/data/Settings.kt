@@ -25,6 +25,8 @@ data class Settings(
   val instructions: String = "",
   val temperature: Float = 0.7f,
   val context: Int = 16384,
+  /** Summarize the older part of a chat when the memory is nearly full. */
+  val compact: Boolean = true,
   /** Tokens for each image: more detail takes longer to read. */
   val detail: Int = 280,
   val keepModel: Boolean = true,

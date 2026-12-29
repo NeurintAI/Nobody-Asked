@@ -45,6 +45,10 @@ class PicturesTest {
   private val sample by lazy { java.io.ByteArrayOutputStream().also { o -> Bitmap.createBitmap(900, 700, Bitmap.Config.ARGB_8888).also { b -> android.graphics.Canvas(b).run { drawColor(0xFFDDE7C7.toInt()); drawCircle(300f, 350f, 180f, android.graphics.Paint().apply { color = 0xFFCC4433.toInt() }) } }.compress(Bitmap.CompressFormat.JPEG, 90, o) }.toByteArray() }
   private val scenes: List<Pair<String, @Composable () -> Unit>> = listOf(
     "chat" to { Column { ModelButton(ModelState.Ready("m"), null, "MiniCPM5-15B-A2.5B.gguf", emptyList(), {}, {}); Box(Modifier.weight(1f)) { Messages(chat, null) } } },
+    "memory" to { val u = Usage("c", 12_310, 16384, 2140, 412); Column {
+      Row(Modifier.padding(8.dp)) { listOf(0.08f, 0.38f, 0.75f, 1f).forEach { MemoryButton(Usage("c", (16384 * it).toInt(), 16384), true, true, {}) {} } }
+      Box(Modifier.weight(1f)) { Messages(chat, null, Summary("- Lisbon: rain tomorrow", chat[1].id)) }
+      Column(Modifier.padding(24.dp)) { MemoryDetails(u, true) {} } } },
     "files" to { Column { Box(Modifier.weight(1f)) { Messages(listOf(Message.user("Which of these rooms is cheaper?", listOf(Part.File("Hotel offer.pdf", "x", 5200), Part.File("Travel guide to Lisbon and the coast.epub", "x", 412_000, "n"))), chat[1]), null) }
       Input(listOf(Attachment("Notes.docx", "x".repeat(2300)), Attachment("Big report.pdf"), Attachment("photo.zip", problem = "This kind of file cannot be read")), {}, {}, null, "", {}, false, false, true, { true }, {}) } },
     "images" to { CompositionLocalProvider(LocalPictures provides { sample }) { Column { Box(Modifier.weight(1f)) { Messages(listOf(Message.user("What did the cake cost?", listOf(Part.Picture("a", "a", 900, 700, 280))), chat[1], Message.user("And these?", List(3) { Part.Picture("b$it", "b$it", 700, 900, 280) })), null) }

@@ -1,0 +1,4 @@
+- See how full the chat memory is: the ring at the top shows it, and a tap shows the details
+- Compact a chat: the model replaces older messages in its memory with a summary, and you still see every message
+- Long chats are compacted automatically when the memory is nearly full; this can be switched off
+- Chats that are too large after a change of settings are summarized instead of losing their beginning

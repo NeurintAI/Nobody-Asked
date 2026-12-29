@@ -22,9 +22,10 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], application = android.app.Application::class)
 class SessionTest {
   private val context get() = RuntimeEnvironment.getApplication()
+  private var now: () -> String = { "" }
   private fun until(what: String, seconds: Int = 60, done: () -> Boolean) {
     val end = System.currentTimeMillis() + seconds * 1000
-    while (!done()) { check(System.currentTimeMillis() < end) { "waited too long: $what" }; shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(3) }
+    while (!done()) { check(System.currentTimeMillis() < end) { "waited too long: $what; ${now()}" }; shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(3) }
   }
 
   @Test fun aDayInTheApp() {
@@ -38,14 +39,15 @@ class SessionTest {
     val settings = SettingsStore(context.getSharedPreferences("s", Context.MODE_PRIVATE)); settings.change { it.copy(model = a, temperature = 0.01f, agents = 0, levels = Permission.entries.filter { p -> p.group == "Phone" || p.group == "Web" }.associateWith { Level.OFF } + (Permission.WORKSPACE to Level.ASK)) }
     var alerts = 0
     val s = Session(scope, settings, models, files, { _, chat -> FileTools { mapOf("workspace" to Workspace(files.workspace(chat))) }.all }, File(files.workspace("x").parentFile, "states"), onQuestion = { alerts++ })
+    now = { "${s.engine.state.value} ${s.ongoing.value?.live?.message?.value}" }
     s.start(); s.entered()
     until("model loaded") { s.engine.state.value is ModelState.Ready }
     assertFalse("nothing to send", s.send("  "))
 
     // Leave a chat while it is answering, look at another, come back
-    assertTrue(s.send("Write a long story about the sea."))
+    assertTrue(s.send("Tell me a long story about the sea, here in the chat. Do not use files."))
     val first = s.shown.value.chat.id
-    until("text") { s.ongoing.value!!.live.message.value.text.length > 60 }
+    until("text") { check(s.ongoing.value != null) { "ended: ${s.shown.value.chat.messages.last()}" }; s.ongoing.value!!.live.message.value.text.length > 60 }
     s.newChat(); assertTrue(s.shown.value.chat.messages.isEmpty() && s.shown.value.live == null); assertNotNull(s.ongoing.value)
     assertFalse("one reply at a time", s.send("Hello"))
     s.open(first); assertNotNull(s.shown.value.live)
@@ -66,6 +68,12 @@ class SessionTest {
     s.open(first); until("opened") { !s.shown.value.loading }; s.useModel(b)
     assertTrue(s.send("Say hello.")); until("answer from the other model") { s.ongoing.value == null }
     assertEquals(ModelState.Ready(b.removeSuffix(".gguf")), s.engine.state.value); assertNull(s.shown.value.chat.messages.last().problem); println("SESSION changed the model and answered in ${System.currentTimeMillis() - asked} ms")
+
+    // Compacted, with everything still on the screen; stopped halfway, nothing changes
+    var told: String? = "nothing"; s.compact { told = it }; assertFalse("busy", s.send("Hello")); s.stop(); until("stopped") { s.ongoing.value == null }; assertNull(s.shown.value.chat.summary)
+    s.compact { told = it }; until("compacted") { s.ongoing.value == null && told != "nothing" }
+    assertNull(told); assertNotNull(s.shown.value.chat.summary); assertEquals(4, s.shown.value.chat.messages.size); assertEquals(s.shown.value.chat, files.load(first))
+    assertEquals(first, s.engine.usage.value!!.chat); assertTrue(s.engine.usage.value!!.summary > 0); println("SESSION summary: ${s.shown.value.chat.summary!!.text}")
 
     // Copy, delete, and a chat that is gone
     s.copy(first); until("copied") { s.shown.value.chat.title.endsWith("(copy)") && !s.shown.value.loading }; assertEquals(4, s.shown.value.chat.messages.size)

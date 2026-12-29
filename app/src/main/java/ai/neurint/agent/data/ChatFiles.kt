@@ -24,7 +24,11 @@ interface SavesMemory {
 
 /** The chat as the model saw it, with everything its tools returned. */
 @Serializable
-data class Seen(val model: String, val system: String, val messageIds: List<String>, val messages: String) {
+data class Seen(
+  val model: String, val system: String, val messageIds: List<String>, val messages: String,
+  /** What it saw before each time the chat was summarized. */
+  val earlier: List<String> = emptyList(),
+) {
   fun bytes(): ByteArray = Base64.getDecoder().decode(messages)
 }
 

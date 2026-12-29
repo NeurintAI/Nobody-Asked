@@ -5,7 +5,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.graphics.BitmapFactory
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,6 +61,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -75,7 +80,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -91,6 +103,8 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import ai.neurint.agent.Session
 import ai.neurint.agent.add
 import ai.neurint.agent.Camera
@@ -99,6 +113,8 @@ import ai.neurint.agent.data.Attachment
 import ai.neurint.agent.data.Message
 import ai.neurint.agent.data.ModelFile
 import ai.neurint.agent.data.Part
+import ai.neurint.agent.data.Summary
+import ai.neurint.agent.engine.Usage
 import ai.neurint.agent.data.duration
 import ai.neurint.agent.data.size as inBytes
 import kotlinx.coroutines.Dispatchers
@@ -144,7 +160,7 @@ fun ChatPage(session: Session, onMenu: () -> Unit, onModels: () -> Unit, onFirst
         shown.loading -> Spinner(24.dp)
         installed?.isEmpty() == true && shown.chat.messages.isEmpty() -> NoModel(onModels)
         shown.chat.messages.isEmpty() -> Text("What can I do for you?", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        else -> key(shown.chat.id) { CompositionLocalProvider(LocalPictures provides { session.picture(shown.chat.id, it) }) { Messages(shown.chat.messages, shown.live) } }
+        else -> key(shown.chat.id) { CompositionLocalProvider(LocalPictures provides { session.picture(shown.chat.id, it) }) { Messages(shown.chat.messages, shown.live, shown.chat.summary) } }
       }
     }
     ongoing?.let { o -> if (o.chat.id != shown.chat.id) Elsewhere(o.live, o.chat.title) { session.open(o.chat.id) } }
@@ -189,10 +205,61 @@ private fun TopBar(session: Session, onMenu: () -> Unit, onModels: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
       IconButton(onMenu) { Icon(Icons.Rounded.Menu, "Chats and settings") }
       Box(Modifier.weight(1f), Alignment.Center) { ModelButton(state, reading, settings.model, installed.orEmpty(), session::useModel, onModels) }
+      val context = LocalContext.current.applicationContext
+      val shown by session.shown.collectAsState()
+      val ongoing by session.ongoing.collectAsState()
+      val usage by session.engine.usage.collectAsState()
+      usage?.takeIf { it.chat == shown.chat.id }?.let { u ->
+        MemoryButton(u, settings.compact, canCompact = ongoing == null && !shown.loading && shown.chat.recent.isNotEmpty(), { on -> session.settings.change { it.copy(compact = on) } }) {
+          session.compact { problem -> if (problem != null) android.widget.Toast.makeText(context, problem, android.widget.Toast.LENGTH_LONG).show() }
+        }
+      }
       IconButton(session::newChat) { Icon(Icons.Rounded.Add, "New chat") }
     }
     // The space stays, so that the chat does not jump.
     Box(Modifier.fillMaxWidth().height(3.dp)) { if (state is ModelState.Loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp)) else reading?.let { Bar(it) } }
+  }
+}
+
+/** How full the chat memory is. A tap shows the numbers and offers to make room. */
+@Composable
+fun MemoryButton(u: Usage, auto: Boolean, canCompact: Boolean, onAuto: (Boolean) -> Unit, onCompact: () -> Unit) {
+  var open by remember { mutableStateOf(false) }
+  val color = memoryColor(u)
+  val track = MaterialTheme.colorScheme.surfaceContainerHighest
+  val percent = (u.part * 100).roundToInt()
+  IconButton({ open = true }, Modifier.semantics { contentDescription = "Chat memory $percent% used" }) {
+    Box(contentAlignment = Alignment.Center) {
+      Canvas(Modifier.size(30.dp)) {
+        val line = Stroke(3.dp.toPx(), cap = StrokeCap.Round)
+        val inset = Offset(line.width / 2, line.width / 2)
+        val inside = Size(size.width - line.width, size.height - line.width)
+        drawArc(track, 0f, 360f, false, inset, inside, style = line)
+        drawArc(color, -90f, 360f * u.part, false, inset, inside, style = line)
+      }
+      Text("$percent", Modifier.clearAndSetSemantics {}, fontSize = 10.sp, lineHeight = 10.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+  }
+  if (open) AlertDialog({ open = false }, title = { Text("Chat memory") }, text = { MemoryDetails(u, auto, onAuto) },
+    confirmButton = { TextButton({ open = false; onCompact() }, enabled = canCompact && u.worthCompacting) { Text("Compact now") } }, dismissButton = { TextButton({ open = false }) { Text("Close") } })
+}
+
+@Composable
+private fun memoryColor(u: Usage) = when { u.part >= 0.9f -> MaterialTheme.colorScheme.error; u.part >= 0.7f -> Leaves; else -> MaterialTheme.colorScheme.primary }
+
+@Composable
+fun MemoryDetails(u: Usage, auto: Boolean, onAuto: (Boolean) -> Unit) = Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(12.dp)) {
+  fun n(tokens: Int) = "%,d".format(tokens)
+  Text("${n(u.used)} of ${n(u.total)} tokens used", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+  LinearProgressIndicator({ u.part }, Modifier.fillMaxWidth().height(6.dp), color = memoryColor(u), drawStopIndicator = {})
+  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    for ((what, tokens) in listOfNotNull("Instructions and tools" to u.instructions, ("Summary" to u.summary).takeIf { u.summary > 0 }, "Messages and results" to u.messages, "Free" to u.total - u.used))
+      Row(Modifier.fillMaxWidth()) { Quiet(what, Modifier.weight(1f)); Text(n(tokens), style = MaterialTheme.typography.bodySmall) }
+  }
+  Quiet("Compacting replaces older messages in the model's memory with a summary. You still see every message in the chat." + if (u.worthCompacting) "" else " This chat is still too short for that.", lines = 5)
+  Row(Modifier.fillMaxWidth().clickable { onAuto(!auto) }, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+    Text("Compact automatically when nearly full", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+    Switch(auto, null)
   }
 }
 
@@ -226,15 +293,30 @@ fun ModelButton(state: ModelState, reading: Float?, chosen: String?, installed: 
 }
 
 @Composable
-fun Messages(messages: List<Message>, live: LiveReply?) {
+fun Messages(messages: List<Message>, live: LiveReply?, summary: Summary? = null) {
   val list = rememberLazyListState()
   val writing = remember(live) { live?.forScreen() }?.collectAsState(live!!.message.value)?.value
   val seen = remember { mutableSetOf<String>() } // replies that were seen being written
   if (writing != null) seen += writing.id
   val follow = rememberFollow(list, messages.count { it.fromUser }, live != null)
   LazyColumn(Modifier.fillMaxSize().nestedScroll(follow.connection), list, contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 16.dp)) {
-    for (m in messages) message(m, m.id in seen)
+    for (m in messages) {
+      message(m, m.id in seen)
+      if (m.id == summary?.after) item(summary.id, "summary") { Summarized(summary.text) }
+    }
     if (writing != null) message(writing, true)
+  }
+}
+
+/** Between the messages the model knows from its summary and those it still has. */
+@Composable
+private fun Summarized(text: String) {
+  var show by remember { mutableStateOf(false) }
+  if (show) FoundDialog("What the model keeps of the messages above", text) { show = false }
+  Row(Modifier.fillMaxWidth().padding(vertical = 8.dp).clip(RoundedCornerShape(10.dp)).clickable(onClickLabel = "Read the summary") { show = true }.padding(vertical = 8.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+    HorizontalDivider(Modifier.weight(1f))
+    Text("Compacted · read the summary", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    HorizontalDivider(Modifier.weight(1f))
   }
 }
 

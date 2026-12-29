@@ -282,7 +282,15 @@ int
 LLMInference::prefill(int maxTokens) {
     if (!_ownFormat || _messages.empty()) return 0;
     const std::string prompt = _formatChat(false);
-    if (_kvText.compare(0, prompt.size(), prompt) == 0) return 0; // all read; more may follow from the last chat
+    if (_kvText.compare(0, prompt.size(), prompt) == 0) { // all read; more may follow from the last chat
+        size_t chars = _kvText.size();
+        for (_spare = 0; _spare < _kvTokens.size(); _spare++) {
+            const size_t n = _piece(_kvTokens[_kvTokens.size() - 1 - _spare]).size();
+            if (chars < prompt.size() + n) break;
+            chars -= n;
+        }
+        return 0;
+    }
     _setPrompt(prompt);
     const int left = _promptTokens.size();
     if (_kvTokens.size() + left >= llama_n_ctx(_ctx)) throw std::runtime_error("the instructions do not fit; raise Max tokens");
@@ -418,6 +426,7 @@ LLMInference::_readPart(const llama_token *tokens, int n, int max) {
 
 void
 LLMInference::_evaluated(const llama_token *tokens, int n) {
+    _spare = 0;
     const llama_vocab *vocab = llama_model_get_vocab(_model);
     for (int i = 0; i < n; i++) {
         if (!(_kvTokens.empty() && tokens[i] == llama_vocab_bos(vocab))) _kvText += _piece(tokens[i]);
@@ -430,6 +439,7 @@ LLMInference::_evaluated(const llama_token *tokens, int n) {
 // The linear attention state cannot be rolled back, so anything but a continuation starts over.
 void
 LLMInference::_setPrompt(const std::string &prompt) {
+    _spare = 0;
     const llama_vocab *vocab = llama_model_get_vocab(_model);
     if (!_kvText.empty() && prompt.size() > _kvText.size() && prompt.compare(0, _kvText.size(), _kvText) == 0) {
         _promptTokens = _tokens(prompt.substr(_kvText.size()), false);
@@ -460,6 +470,7 @@ LLMInference::_setPrompt(const std::string &prompt) {
 
 void
 LLMInference::_forgetAll() {
+    _spare = 0;
     for (int i = 0; i < MAX_AGENTS; i++) closeAgent(i);
     llama_memory_clear(llama_get_memory(_ctx), true);
     _kvTokens.clear();
@@ -635,7 +646,7 @@ LLMInference::askAgent(int id, const char *query) {
 
 int
 LLMInference::room() const {
-    size_t used = _kvTokens.size();
+    size_t used = _kvTokens.size() - _spare;
     for (const Agent &a : _agents) if (a.open) used += a.tokens - a.shared;
     return (int) llama_n_ctx(_ctx) - (int) used;
 }

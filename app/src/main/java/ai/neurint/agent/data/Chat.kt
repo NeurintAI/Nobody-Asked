@@ -11,9 +11,19 @@ fun newId(): String = UUID.randomUUID().toString()
 
 /** Everything here is immutable: a changed reply shares all parts that did not change, so only those are drawn again. */
 @Immutable @Serializable
-data class Chat(val id: String = newId(), val title: String = "", val updated: Long = 0, val messages: List<Message> = emptyList()) {
+data class Chat(val id: String = newId(), val title: String = "", val updated: Long = 0, val messages: List<Message> = emptyList(), val summary: Summary? = null) {
+  /** What the model still gets word for word: the messages after the summarized ones. */
+  val recent get() = messages.drop(summarized)
+  /** So many messages, from the first one on, are only known to the model from the summary. */
+  val summarized get() = summary?.let { s -> messages.indexOfFirst { it.id == s.after } + 1 } ?: 0
+  /** What the model knows of the chat, to tell versions apart. */
+  val known get() = listOfNotNull(summary?.id?.takeIf { summarized > 0 }) + recent.map { it.id }
   val info get() = ChatInfo(id, title, updated)
 }
+
+/** Stands for all messages up to and including [after], to make room in the model's memory. The messages themselves stay in the chat. */
+@Immutable @Serializable
+data class Summary(val text: String, val after: String, val id: String = newId())
 
 /** What the list of chats needs to know. */
 @Immutable @Serializable

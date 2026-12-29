@@ -6,6 +6,7 @@ A private AI agent for Android. The model runs on your device, and nothing happe
 - **Agentic:** searches the web, works with files, sets timers and alarms, drafts messages and calendar events, and runs several agents at once.
 - **Sees images:** ask about photos, screenshots and scanned pages with a model that can see, such as Gemma 4. The app reads from the model file what it can do.
 - **Reads your files:** attach text, code, PDF, Word, PowerPoint, OpenDocument and e-book files, or share them from other apps.
+- **Handles long chats:** shows how much of the model's memory is used and summarizes older messages when it fills up. The summary is there to read.
 - **Controlled:** every action is off, asks first, or follows a rule you set.
 - **Transparent:** you see what leaves the device and where it goes, and every action is logged.
 - **Open:** use any compatible GGUF model, and export your chats at any time.

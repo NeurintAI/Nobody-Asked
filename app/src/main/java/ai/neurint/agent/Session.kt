@@ -24,9 +24,11 @@ import ai.neurint.agent.tools.Workspace
 import ai.neurint.agent.tools.Gate
 import ai.neurint.agent.tools.Request
 import ai.neurint.agent.tools.Tool
+import android.util.Log
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -190,25 +192,31 @@ class Session(
         screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
         pictures.exceptionOrNull()?.let { e -> failedToAdd = e.message ?: "The images could not be saved" }
       }
-      val earlier = before.messages.flatMap { it.files }
-      if (whole.isNotEmpty() || earlier.any { it.note.isNotEmpty() }) {
-        val needed = withContext(NonCancellable + Dispatchers.Default) { // not lost if it is stopped now
-          val workspace = Workspace(files.workspace(chat.id))
-          val new = fit(whole.map { it.name to it.text!! }, settings.current.value.context, earlier.map { it.name }, text)
-          new.forEachIndexed { i, f -> if (f.note.isNotEmpty()) workspace.write(listOf(f.name), whole[i].text!!) }
-          val old = if (new.isNotEmpty()) emptyList() else earlier.filter { it.note.isNotEmpty() }.map { it.name }.distinct()
-          new + old.mapNotNull { n -> runCatching { workspace.open(listOf(n))?.use { it.readBytes().decodeToString() } }.getOrNull()?.let { passages(n, it, text, 5000 / old.size, false) } }
-        }
-        question = question.copy(parts = question.parts.filter { it is Part.Picture } + needed + question.parts.filter { it is Part.Text })
+      val workspace = Workspace(files.workspace(chat.id))
+      fun asks(files: List<Part.File>) {
+        question = question.copy(parts = question.parts.filter { it is Part.Picture } + files + question.parts.filter { it is Part.Text })
         chat = chat.copy(messages = before.messages + question)
         writing.value = Ongoing(chat, now.live)
         screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
       }
+      if (whole.isNotEmpty()) asks(withContext(NonCancellable + Dispatchers.Default) { // not lost if it is stopped now
+        fit(whole.map { it.name to it.text!! }, settings.current.value.context, before.messages.flatMap { it.files }.map { it.name }, text)
+          .onEachIndexed { i, f -> if (f.note.isNotEmpty()) workspace.write(listOf(f.name), whole[i].text!!) }
+      })
       val saver = launch { while (true) { save(chat.copy(messages = chat.messages + now.live.message.value)); delay(20_000) } } // in case Android closes the app
       var done: Message? = null
       try {
         ready?.join()
-        done = if (failedToAdd != null) now.live.finish(failedToAdd) else engine.reply(before, question, now.live, file, settings.current.value)
+        val s = settings.current.value
+        if (failedToAdd == null) {
+          val filed = before.messages.any { it.files.isNotEmpty() }
+          if (s.compact && before.messages.isNotEmpty()) try {
+            chat = chat.copy(summary = engine.compact(before, question, if (filed && whole.isEmpty()) MOST / 6 else 0, now.live, file, s).summary)
+          } catch (e: CancellationException) { throw e } catch (e: Throwable) { Log.w("Session", "Not summarized", e) } // the reply goes on, or says what is wrong
+          val old = if (filed && whole.isEmpty()) withContext(Dispatchers.Default) { fromFiles(chat, before.messages.size, workspace, text) } else emptyList()
+          if (old.isNotEmpty()) asks(old) else screen.update { if (it.chat.id == chat.id) Shown(chat, now.live) else it }
+        }
+        done = if (failedToAdd != null) now.live.finish(failedToAdd) else engine.reply(before.copy(summary = chat.summary), question, now.live, file, s)
       } finally {
         withContext(NonCancellable) {
           saver.cancel(); saver.join()
@@ -222,6 +230,47 @@ class Session(
       }
     }
     return true
+  }
+
+  /** What the model needs for this question from files it no longer has word for word: long ones, and those in summarized messages. */
+  private fun fromFiles(chat: Chat, before: Int, workspace: Workspace, text: String): List<Part.File> {
+    val gone = chat.messages.take(chat.summarized).flatMap { it.files }.filter { it.note.isEmpty() }
+    for (f in gone) runCatching { if (workspace.open(listOf(f.name))?.use { true } != true) workspace.write(listOf(f.name), f.text) }
+    val names = (chat.messages.take(before).flatMap { it.files }.filter { it.note.isNotEmpty() } + gone).map { it.name }.distinct()
+    return names.mapNotNull { n -> runCatching { workspace.open(listOf(n))?.use { it.readBytes().decodeToString() } }.getOrNull()?.let { passages(n, it, text, 5000 / names.size, false) } }
+  }
+
+  /** Summarizes the older part of the chat on the screen now. [tell] gets null, or what went wrong. */
+  fun compact(tell: (String?) -> Unit) {
+    val chat = screen.value.chat
+    val file = model() ?: return
+    if (writing.value != null || screen.value.loading || chat.recent.isEmpty()) return
+    val live = LiveReply()
+    writing.value = Ongoing(chat, live)
+    screen.value = Shown(chat, live)
+    onReply(true)
+    val ready = prepare
+    reply = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+      var done = chat
+      var problem: String? = null
+      try {
+        ready?.join()
+        done = engine.compact(chat, null, 0, live, file, settings.current.value)
+        if (done === chat) problem = "The model wrote no summary. Nothing was changed."
+      } catch (e: CancellationException) { throw e } catch (e: Throwable) {
+        Log.w("Session", "Not summarized", e)
+        problem = "The chat could not be compacted: ${e.message ?: e}"
+      } finally {
+        withContext(NonCancellable) {
+          if (done !== chat) save(done)
+          screen.update { if (it.chat.id == done.id) Shown(done) else it }
+          writing.value = null
+          onReply(false)
+          if (!onScreen) left() else if (done === chat || screen.value.chat.id != done.id) prepare()
+        }
+      }
+      tell(problem)
+    }
   }
 
   fun stop() { reply?.cancel() }

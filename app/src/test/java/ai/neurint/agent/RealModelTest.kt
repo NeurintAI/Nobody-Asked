@@ -143,6 +143,44 @@ abstract class RealModel(private val path: String?, name: String) {
     runBlocking { engine.unload() }
   }
 
+  /** Long chats go on with a summary: one the model has read, one larger than its memory, and again after a restart. */
+  @Test fun compactsLongChats() {
+    if (path == null) return
+    settings = settings.copy(context = 8192)
+    fun said(user: Boolean, text: String) = Message(fromUser = user, parts = listOf(Part.Text(text)))
+    fun talk(topic: String, n: Int) = listOf(said(true, "Tell me about $topic."), said(false, (1..n).joinToString(" ") { "Point $it about $topic: it depends on the season, the region and the tools at hand, and people disagree about it." }))
+    val facts = listOf(said(true, "I am planning a trip to Porto with my sister Marlene. We leave on 14 March, and the budget is 1,250 euros. Please remember that."), said(false, "Noted: Porto with Marlene, leaving on 14 March, budget 1,250 euros."))
+    fun compact(chat: Chat, question: Message?) = runBlocking {
+      val live = LiveReply(); val t = System.currentTimeMillis()
+      engine.compact(chat, question, 0, live, File(path), settings).also { c ->
+        println("COMPACT ${System.currentTimeMillis() - t} ms, ${c.summarized} of ${c.messages.size} messages, ${engine.usage.value}\n${c.summary?.text}\n"); files.save(c) }
+    }
+    fun check(chat: Chat): Chat = ask(chat, "When do we leave, with whom, and what is the budget? Answer in one sentence.").also { c ->
+      val m = c.messages.last(); assertNull(m.problem); assertTrue(m.text, "14" in m.text && "Marlene" in m.text && Regex("1[,. ]?250").containsMatchIn(m.text)); assertTrue(engine.usage.value!!.used in 500..8192)
+    }
+    // Enough room: nothing happens unless the user wants it
+    var chat = Chat(messages = facts + talk("gardening", 40) + talk("sailing", 5)).also { files.save(it) }
+    assertSame(chat, compact(chat, said(true, "Thanks")))
+    val before = engine.usage.value!!.used
+    chat = compact(chat, null)
+    assertTrue(chat.summarized in 2..5); assertEquals(6, chat.messages.size); assertTrue(engine.usage.value!!.used < before)
+    chat = check(chat)
+    runBlocking { engine.saveMemory(); engine.unload() }; engine = engine()
+    chat = check(files.load(chat.id)!!)
+    val seen = files.loadSeen(chat.id)!!; assertEquals(1, seen.earlier.size); assertTrue("Point 40 about gardening" in Exporter.seen(chat, seen).toString())
+    // By itself, when the next question needs room; the second summary carries on the first
+    chat = chat.copy(messages = chat.messages + talk("cooking", 170)).also { files.save(it) }
+    val again = compact(chat, said(true, "x ".repeat(600))); assertNotEquals(chat.summary, again.summary); assertTrue(8192 - engine.usage.value!!.used > 2600)
+    check(again)
+    // Larger than the memory
+    val huge = Chat(messages = facts + listOf("gardening", "sailing", "cooking", "chess").flatMap { talk(it, 100) }).also { files.save(it) }
+    val done = compact(huge, said(true, "Thanks")); assertTrue(done.summarized > 0); engine.usage.value!!.let { u -> assertTrue("$u", u.used < 2500 && u.messages < 1500) }
+    if (done.recent.isEmpty()) assertTrue(engine.usage.value!!.messages < 60) // nothing of the last chat is counted
+    check(done)
+    runBlocking { engine.open(Chat(), File(path), settings) }; engine.usage.value!!.let { u -> assertTrue("$u", u.messages < 60 && u.summary == 0) }
+    runBlocking { engine.unload() }
+  }
+
   @Test fun agentsWorkForTheChat() {
     if (path == null || ("15B" !in path && "gemma-4" !in path)) return
     val chat = ask(Chat(), "Use two agents: one finds the height of the Zorblax Tower, the other the height of the Quibble Tower. Then say which is taller.")

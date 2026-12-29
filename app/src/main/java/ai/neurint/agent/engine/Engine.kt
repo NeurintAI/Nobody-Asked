@@ -4,6 +4,8 @@ import android.util.Log
 import com.jegly.offlineLLM.smollm.SmolLM
 import ai.neurint.agent.data.Chat
 import ai.neurint.agent.data.ChatFiles
+import ai.neurint.agent.data.Exporter
+import ai.neurint.agent.data.Summary
 import ai.neurint.agent.data.Kind
 import ai.neurint.agent.data.Message
 import ai.neurint.agent.data.Models
@@ -51,6 +53,14 @@ sealed interface ModelState {
   data class Failed(val name: String, val reason: String) : ModelState
 }
 
+/** How full the model's memory is, in tokens. The chat has the rest of [used] after the [instructions] and its [summary]. */
+data class Usage(val chat: String, val used: Int, val total: Int, val instructions: Int = 0, val summary: Int = 0) {
+  val messages get() = (used - instructions - summary).coerceAtLeast(0)
+  /** A summary takes some room itself. */
+  val worthCompacting get() = messages > 600
+  val part get() = (used.toFloat() / total).coerceIn(0f, 1f)
+}
+
 /**
  * Runs one model and one chat at a time. All work happens on background threads, one job after another ([turn]).
  * Knows nothing about screens: replies are written into a [LiveReply].
@@ -72,6 +82,10 @@ class Engine(
   /** How far an opened chat has been read, or null. */
   val reading: StateFlow<Float?> = reads
 
+  private val use = MutableStateFlow<Usage?>(null)
+  /** For the chat the model works on. */
+  val usage: StateFlow<Usage?> = use
+
   private data class Loaded(val file: File, val temperature: Float, val context: Int, val vision: File?) {
     val key = "$FORMAT|${file.path}|${file.length()}|${file.lastModified()}" + vision?.let { "|${it.name}|${it.length()}" }.orEmpty()
   }
@@ -85,9 +99,12 @@ class Engine(
 
   // The chat that the model has in its memory
   private var chatId: String? = null
-  private var known: List<String> = emptyList() // message ids
+  private var known: List<String> = emptyList() // as in Chat.known
+  private var earlier: List<String> = emptyList() // as in Seen
   private var system = ""
   private var unsaved = false // it remembers more than is on disk
+  private var instructions = 0 // tokens
+  private var summarySize = 0 // tokens
   private var newDate: String? = null // to be mentioned with the next question
 
   val canUseTools get() = format != null
@@ -96,9 +113,98 @@ class Engine(
   suspend fun open(chat: Chat, file: File, settings: Settings) = withContext(Dispatchers.Default) {
     turn.withLock {
       val model = load(file, settings)
-      settle(model, chat, settings)
-      readAhead(model) { reads.value = it }
+      if (settle(model, chat, settings, whole = settings.compact)) readAhead(model) { reads.value = it }
+      count(model)
     }
+  }
+
+  /**
+   * Replaces the older part of the chat by a summary if there is no room for [question], [more] tokens and a reply; always if [question] is null.
+   * Returns the chat with the new summary, or as it was.
+   */
+  suspend fun compact(chat: Chat, question: Message?, more: Int, live: LiveReply, file: File, settings: Settings): Chat = withContext(Dispatchers.Default) {
+    turn.withLock {
+      live.now("Loading the model")
+      val model = load(file, settings)
+      val tell = { p: Float? -> if (p != null) live.now("Reading the chat", p) }
+      var now = chat
+      try {
+        live.now("Reading the chat")
+        var whole = settle(model, now, settings, whole = true)
+        val total = settings.context
+        val instructions = model.countTokens(system)
+        val reserve = reply(total) + more + (question?.let { q -> size(model, listOf(q)) + q.pictures.sumOf { it.tokens } } ?: 0)
+        var past = earlier
+        fun full() = !whole || model.room() < reserve || total - instructions - summarySize - size(model, now.recent) < reserve
+        // Several rounds only for a chat that is larger than the memory, such as after a change to a smaller one.
+        for (round in 1..MOST_ROUNDS) {
+          if (now.recent.isEmpty()) break
+          if (whole) readAhead(model, tell)
+          if (!(question == null && round == 1) && !full()) break
+          if (!whole || model.room() < ROOM_FOR_SUMMARY) { // reads the messages again, without what the tools returned and as many as fit
+            val room = minOf(total - instructions - 2 * ROOM_FOR_SUMMARY, space(total, instructions) - summarySize) * 9 / 10
+            var left = room
+            val part = now.recent.takeWhile { m -> left -= minOf(size(model, listOf(m)), room / 3); left >= 0 }.ifEmpty { now.recent.take(1) }
+            settle(model, now.copy(messages = now.messages.take(now.summarized) + part), settings, whole = false, again = true)
+            readAhead(model, tell)
+            val text = summarize(model, live) ?: break
+            now = now.copy(summary = Summary(text, part.last().id))
+          } else {
+            val text = summarize(model, live) ?: break
+            val room = minOf(total / 5, total - instructions - MOST_FOR_SUMMARY - reserve, size(model, now.recent) / 4)
+            val kept = Prompts.keep(now.recent, room) { size(model, listOf(it)) }
+            now = now.copy(summary = Summary(text, now.recent[now.recent.size - kept - 1].id))
+          }
+          past = past + Base64.getEncoder().encodeToString(model.exportMessages())
+          live.now("Reading the summary")
+          whole = settle(model, now, settings, whole = true)
+          earlier = past
+          if (whole) {
+            readAhead(model) { p -> if (p != null) live.now("Reading the summary", p) }
+            remember(model)
+          }
+        }
+      } catch (e: Throwable) {
+        chatId = null // unsure what the model knows now
+        throw e
+      } finally {
+        count(model)
+      }
+      now
+    }
+  }
+
+  /** The model's summary of the chat it has read, or null if it wrote none. */
+  private suspend fun summarize(model: SmolLM, live: LiveReply): String? {
+    val said = "Summarizing the older part of the chat"
+    live.now(said)
+    chatId = null // the request is not part of the chat, so it is set up anew afterwards
+    model.forbid(format?.open.orEmpty())
+    var text = ""
+    var tokens = 0
+    fun shown() = ToolFormat.clean(format?.visible(text) ?: text).trim()
+    model.getResponseAsFlow(Prompts.SUMMARIZE).takeWhile { tokens < MOST_FOR_SUMMARY && ToolFormat.stops.none { it in text } }.collect {
+      currentCoroutineContext().ensureActive()
+      text += it
+      if (tokens++ % 5 == 0) live.now(said, tokens.toFloat() / MOST_FOR_SUMMARY)
+    }
+    model.forbid("")
+    ToolFormat.stops.mapNotNull { s -> text.indexOf(s).takeIf { it >= 0 } }.minOrNull()?.let { text = text.substring(0, it) }
+    if (tokens >= MOST_FOR_SUMMARY) text = text.substringBeforeLast('\n')
+    return shown().ifEmpty { null }
+  }
+
+  private fun size(model: SmolLM, messages: List<Message>) = messages.sumOf { model.countTokens(it.forModel(sees)) + 8 }
+  private fun space(total: Int, instructions: Int) = total - instructions - minOf(2048, total / 4)
+
+  /** Tokens to keep free for a reply with a few searches. */
+  private fun reply(total: Int) = (total / 4).coerceIn(1500, 6000)
+
+  /** Tells the screen how full the memory is. */
+  private fun count(model: SmolLM) {
+    val id = chatId
+    val total = loaded?.context ?: return
+    if (id != null) use.value = Usage(id, (total - model.room()).coerceIn(0, total), total, instructions, summarySize)
   }
 
   /** Writes the reply to [question], which follows the messages in [chat]. Returns it also when it was stopped or failed. */
@@ -109,8 +215,9 @@ class Engine(
         live.now("Loading the model")
         val model = load(file, settings)
         live.now("Reading the chat")
-        settle(model, chat, settings)
+        settle(model, chat, settings, whole = false)
         readAhead(model) { p -> if (p != null) live.now("Reading the chat", p) }
+        count(model)
         try {
           check(sees || question.pictures.isEmpty()) { "This model cannot see images. Choose another model." }
           show(model, chat.id, listOf(question))
@@ -124,7 +231,7 @@ class Engine(
           chatId = null // unsure what the model knows now
           throw e
         } finally {
-          if (chatId != null) learn(model, question.id, live.message.value.id)
+          if (chatId != null) { learn(model, question.id, live.message.value.id); count(model) }
         }
       }
       live.finish(stats = meter.average())
@@ -132,7 +239,8 @@ class Engine(
       live.finish("Stopped", meter.average().takeIf { it.tokens > 0 })
     } catch (e: Throwable) { // also errors such as a full memory, which would otherwise close the app
       Log.w(TAG, "Reply failed", e)
-      live.finish(e.message ?: e.toString(), meter.average().takeIf { it.tokens > 0 })
+      val full = e.message == "context size reached"
+      live.finish(if (full) "The chat memory is full. " + (if (settings.compact) "Your next message will make room." else "Compact the chat to go on.") else e.message ?: e.toString(), meter.average().takeIf { it.tokens > 0 })
     }
   }
 
@@ -145,7 +253,7 @@ class Engine(
     turn.withLock {
       llm?.let { saveMemoryOf(it); it.close() }
       llm = null; loaded = null; chatId = null; format = null
-      states.value = ModelState.None
+      states.value = ModelState.None; use.value = null
     }
   }
 
@@ -191,16 +299,19 @@ class Engine(
     files.saveMemory(id, memory(model), loaded!!.key)
   }
 
-  /** Makes the model know exactly this chat. */
-  private suspend fun settle(model: SmolLM, chat: Chat, settings: Settings) {
+  /**
+   * Makes the model know exactly this chat. If it is too large, the oldest messages are left out; or, if it must be [whole], nothing is read and this is false.
+   * [again]: from the messages alone, although more was kept.
+   */
+  private suspend fun settle(model: SmolLM, chat: Chat, settings: Settings, whole: Boolean, again: Boolean = false): Boolean {
     val format = format
-    val ids = chat.messages.map { it.id }
+    val ids = chat.known
     val tools = if (format == null || Models.chatOnly(loaded!!.file.length())) emptyList() else offered(settings, toolbox(settings, chat.id))
     val base = Prompts.system(settings, tools)
     val wanted = if (tools.isEmpty()) base else format!!.systemPrompt(base, tools)
-    if (chatId == chat.id && known == ids && Prompts.undated(system) == Prompts.undated(wanted)) {
+    if (!again && chatId == chat.id && known == ids && Prompts.undated(system) == Prompts.undated(wanted)) {
       if (system != wanted) newDate = Prompts.dateIn(wanted)
-      return
+      return true
     }
     saveMemoryOf(model)
     chatId = null
@@ -219,14 +330,24 @@ class Engine(
       // They contain the date, so old files pile up.
       if (model.saveState(state.path)) stateDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
     }
-    if (ids.isNotEmpty() && !reopen(model, chat, ids)) {
-      val room = settings.context - model.countTokens(wanted) - minOf(2048, settings.context / 4)
-      show(model, chat.id, chat.messages)
-      Prompts.recall(chat.messages, room, sees, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.forModel(sees)) else model.addAssistantMessage(it.text) }
+    instructions = model.countTokens(wanted)
+    val summary = chat.summary?.takeIf { chat.summarized > 0 }?.let { Prompts.summary(it.text) }
+    summarySize = summary?.let { model.countTokens(it) + model.countTokens(Prompts.SUMMARY_READ) + 16 } ?: 0
+    earlier = files.loadSeen(chat.id)?.earlier.orEmpty()
+    if (ids.isNotEmpty() && (again || !reopen(model, chat, ids, settings.context))) {
+      val room = space(settings.context, instructions) - summarySize
+      show(model, chat.id, chat.recent)
+      if (whole && size(model, chat.recent) > room) {
+        use.value = Usage(chat.id, minOf(settings.context, instructions + summarySize + size(model, chat.recent)), settings.context, instructions, summarySize)
+        return false
+      }
+      if (summary != null) { model.addUserMessage(summary); model.addAssistantMessage(Prompts.SUMMARY_READ) }
+      Prompts.recall(chat.recent, room, sees, model::countTokens).forEach { if (it.fromUser) model.addUserMessage(it.forModel(sees)) else model.addAssistantMessage(it.text) }
     }
     known = ids
     chatId = chat.id
     unsaved = false
+    return true
   }
 
   /** Gives the model the images in these messages. */
@@ -235,11 +356,13 @@ class Engine(
   }
 
   /** Takes up a chat from disk, with all that its searches found. False if that was with another model or other instructions. */
-  private fun reopen(model: SmolLM, chat: Chat, ids: List<String>): Boolean {
+  private fun reopen(model: SmolLM, chat: Chat, ids: List<String>, context: Int): Boolean {
     val seen = files.loadSeen(chat.id) ?: return false
     if (seen.model != loaded!!.key || seen.messageIds != ids || Prompts.undated(seen.system) != Prompts.undated(system)) return false
+    show(model, chat.id, chat.recent)
+    // It may have been written with a larger memory.
+    if (Exporter.messages(seen.bytes()).sumOf { (_, text) -> model.countTokens(text) + 8 } >= context - 64) return false
     if (!model.importMessages(seen.bytes())) return false
-    show(model, chat.id, chat.messages)
     if (seen.system != system) newDate = Prompts.dateIn(system)
     files.loadMemory(chat.id, memory(model), loaded!!.key)
     return true
@@ -262,9 +385,13 @@ class Engine(
 
   private fun learn(model: SmolLM, question: String, reply: String) {
     known = known + question + reply
+    remember(model)
+  }
+
+  private fun remember(model: SmolLM) {
     unsaved = true
     try {
-      files.saveSeen(chatId!!, Seen(loaded!!.key, system, known, Base64.getEncoder().encodeToString(model.exportMessages())))
+      files.saveSeen(chatId!!, Seen(loaded!!.key, system, known, Base64.getEncoder().encodeToString(model.exportMessages()), earlier))
     } catch (e: IllegalStateException) { Log.w(TAG, "Not saved") }
   }
 
@@ -316,6 +443,7 @@ class Engine(
           currentCoroutineContext().ensureActive()
           meter.token()
           reply += piece
+          if (pieces % 10 == 0) count(model)
           if (pieces++ % 5 == 0) meter.current().let { s -> if (helper == null) live.stats(s) else live.change(helper.step) { it.copy(stats = s) } }
           val doing = when {
             format != null && format.open in reply -> "Deciding what to do next"
@@ -420,6 +548,9 @@ class Engine(
 
   companion object {
     private const val TAG = "Engine"
+    private const val MOST_FOR_SUMMARY = 800 // tokens
+    private const val ROOM_FOR_SUMMARY = 1000 // tokens: with the request for it
+    private const val MOST_ROUNDS = 12
     private const val ROOM_FOR_MORE = 2500  // tokens: one more result and the answer
     private const val ROOM_FOR_AGENT = 3000 // tokens: a search or two and its result
     private const val MAX_SHOWN = 8000
